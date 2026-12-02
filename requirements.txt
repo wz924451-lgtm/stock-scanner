@@ -1,1 +1,6 @@
-
+requests
+numpy
+pandas
+yfinance
+scipy
+pandas_market_calendars
