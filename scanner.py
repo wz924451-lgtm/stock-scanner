@@ -1,5 +1,7 @@
 
 import os
+import json
+from pathlib import Path
 import time
 import io
 import requests
@@ -11,10 +13,10 @@ from zoneinfo import ZoneInfo
 from scipy.signal import find_peaks
 
 # =====================================
-# V1 美股成交额前500 日线周线监控
+# V2 美股成交额前800 日线周线监控
 # =====================================
 
-TOP_N = 500
+TOP_N = 800
 RANK_DAYS = 20
 VOL_RATIO = 1.5
 MIN_RR = 2.0
@@ -383,13 +385,13 @@ def detect_patterns(df, trend):
 
     vr = v[-1] / avg_volume
 
-    if vr < VOL_RATIO:
-        return []
 
     signals = []
 
     def add(name, direction, stop, target):
-        if direction != trend:
+        if vr < VOL_RATIO:
+            return
+        if direction != trend and not (name.startswith("W底") or "射击之星" in name or "对称" in name):
             return
 
         signal = make_signal(
@@ -399,6 +401,13 @@ def detect_patterns(df, trend):
 
         if signal:
             signals.append(signal)
+
+    def early(name, direction, anchor, stop=None, target=None):
+        # Compare previous bar as well as persistent state to suppress repeats.
+        signals.append(dict(pattern=name, direction=direction, entry=round(entry,2),
+            stop=None if stop is None else round(stop,2),
+            target=None if target is None else round(target,2), rr=None,
+            volume=round(vr,2), stage="提前预警", anchor=str(df.index[anchor].date())))
 
     # ---------------------------------
     # 1. 牛旗形态
@@ -460,6 +469,10 @@ def detect_patterns(df, trend):
             sh * (length-1) + ih
         )
 
+        if trend == 1 and 0 <= resistance-entry <= 0.5*atr and entry > c[-2] and entry >= sl*length+il:
+            early("牛旗", 1, start, resistance-atr, resistance+pole_height)
+            break
+
         if (
             entry > resistance
             and c[-2] <= prev_resistance
@@ -474,77 +487,38 @@ def detect_patterns(df, trend):
             break
 
     # ---------------------------------
-    # 2. 上升三角形
+    # 2. 三类三角形
     # ---------------------------------
-
     for length in [20, 30, 40, 50]:
-        hh = h[-length-1:-1]
-        ll = l[-length-1:-1]
-
-        peaks, _ = find_peaks(
-            hh, distance=4
-        )
-
-        troughs, _ = find_peaks(
-            -ll, distance=4
-        )
-
-        if (
-            len(peaks) < 2
-            or len(troughs) < 2
-        ):
-            continue
-
-        p = peaks[-3:]
-        t = troughs[-3:]
-
-        resistance = np.mean(hh[p])
-
-        if (
-            np.ptp(hh[p])
-            > 0.015 * resistance
-        ):
-            continue
-
-        slope, intercept = np.polyfit(
-            t, ll[t], 1
-        )
-
-        if slope <= 0:
-            continue
-
-        if not np.all(
-            np.diff(ll[t]) > 0
-        ):
-            continue
-
-        support = (
-            slope * length + intercept
-        )
-
-        height = resistance - np.min(ll)
-
-        if height <= 2 * atr:
-            continue
-
-        if not (
-            0 < resistance-support
-            < 0.65 * height
-        ):
-            continue
-
-        if (
-            entry > resistance
-            and c[-2] <= resistance
-        ):
-            stop = resistance - atr
-            target = resistance + height
-
-            add(
-                "上升三角突破",
-                1, stop, target
-            )
+        hh, ll = h[-length-1:-1], l[-length-1:-1]
+        p = find_peaks(hh, distance=4)[0][-3:]
+        t = find_peaks(-ll, distance=4)[0][-3:]
+        if len(p)<2 or len(t)<2: continue
+        sh, ih = np.polyfit(p, hh[p], 1)
+        sl, il = np.polyfit(t, ll[t], 1)
+        flat_h = np.ptp(hh[p]) <= 0.015*np.mean(hh[p])
+        flat_l = np.ptp(ll[t]) <= 0.015*np.mean(ll[t])
+        if flat_h and sl>0 and not flat_l:
+            sh, ih, name, direction = 0., np.mean(hh[p]), "上升三角形", 1
+        elif flat_l and sh<0 and not flat_h:
+            sl, il, name, direction = 0., np.mean(ll[t]), "下降三角形", -1
+        elif sh<0 and sl>0 and not flat_h and not flat_l:
+            name, direction = "对称三角形", 0
+        else: continue
+        if sl<=sh: continue
+        start = min(p[0],t[0]); apex = (ih-il)/(sl-sh)
+        height = (sh-sl)*start+ih-il
+        upper, lower = sh*length+ih, sl*length+il
+        if height<=2*atr or upper<=lower or apex<=length: continue
+        x = np.arange(start,length)
+        if np.any(c[n-length-1+start:n-1] > sh*x+ih+0.5*atr) or np.any(c[n-length-1+start:n-1] < sl*x+il-0.5*atr): continue
+        if lower<=entry<=upper and (length-start)/(apex-start)>=0.8 and 0<apex-length<=3:
+            early(name,direction,n-length-1+start)
             break
+        if direction>=0 and entry>upper and c[-2]<=sh*(length-1)+ih:
+            add(name+"向上突破",1,upper-atr,upper+height); break
+        if direction<=0 and entry<lower and c[-2]>=sl*(length-1)+il:
+            add(name+"向下突破",-1,lower+atr,lower-height); break
 
     # ---------------------------------
     # 3. W底
@@ -562,6 +536,21 @@ def detect_patterns(df, trend):
         prominence=atr
     )
 
+    # Second bottom can be the current bar; no future bars required.
+    for b2 in range(n-3,n):
+        if l[b2] != min(l[b2-2:]): continue
+        for b1 in range(max(5,b2-60),b2-9):
+            if l[b1] != min(l[b1-2:b1+3]): continue
+            if abs(l[b1]-l[b2])/l[b1]>0.03: continue
+            neck=max(h[b1:b2+1]); bottom=min(l[b1],l[b2])
+            if neck/bottom<1.08 or max(h[max(0,b1-15):b1])<l[b1]*1.08: continue
+            body=abs(c[-1]-o[-1]); span=h[-1]-l[-1]
+            reversal=(c[-1]>h[-2] or (span>0 and min(c[-1],o[-1])-l[-1]>=2*max(body,0.01) and c[-1]>=l[-1]+0.6*span) or (c[-1]>o[-1] and c[-2]<o[-2] and o[-1]<=c[-2] and c[-1]>=o[-2]))
+            stop=bottom-0.25*atr
+            if reversal and v[b2]<=np.mean(v[b2-10:b2]) and entry>stop and (neck-entry)/(entry-stop)>=MIN_RR:
+                early("W底",1,b1,stop,neck); break
+        else: continue
+        break
     found = False
 
     for j in range(
@@ -641,86 +630,86 @@ def detect_patterns(df, trend):
     # 4. 二次上涨射击之星
     # ---------------------------------
 
-    k = n-2
+    for k in (n-1, n-2):
 
-    body = abs(c[k]-o[k])
-    upper = h[k]-max(c[k],o[k])
-    lower = min(c[k],o[k])-l[k]
-    total = h[k]-l[k]
+        body = abs(c[k]-o[k])
+        upper = h[k]-max(c[k],o[k])
+        lower = min(c[k],o[k])-l[k]
+        total = h[k]-l[k]
 
-    shooting_star = (
-        total >= 0.8*atr
-        and upper >= 2*max(body,0.01)
-        and upper >= 0.55*total
-        and lower <= 0.20*total
-        and body <= 0.35*total
-    )
-
-    if shooting_star:
-        start = n-32
-        hh = h[start:k]
-        ll = l[start:k]
-
-        peaks, _ = find_peaks(
-            hh, distance=5
+        shooting_star = (
+            total >= 0.8*atr
+            and upper >= 2*max(body,0.01)
+            and upper >= 0.55*total
+            and lower <= 0.20*total
+            and body <= 0.35*total
         )
 
-        troughs, _ = find_peaks(
-            -ll, distance=5
-        )
+        if shooting_star:
+            start = k-30
+            hh = h[start:k]
+            ll = l[start:k]
 
-        for peak in reversed(peaks):
-            between = troughs[
-                troughs > peak
-            ]
-
-            if not len(between):
-                continue
-
-            trough = between[
-                np.argmin(ll[between])
-            ]
-
-            first_high = hh[peak]
-            pullback_low = ll[trough]
-
-            first_low = np.min(
-                ll[:peak+1]
+            peaks, _ = find_peaks(
+                hh, distance=5
             )
 
-            if first_low <= 0:
-                continue
-
-            first_rally = (
-                first_high/first_low-1
+            troughs, _ = find_peaks(
+                -ll, distance=5
             )
 
-            pullback = (
-                first_high-pullback_low
-            )
+            for peak in reversed(peaks):
+                between = troughs[
+                    troughs > peak
+                ]
 
-            second_rally = (
-                h[k]-pullback_low
-            )
+                if not len(between):
+                    continue
 
-            if (
-                first_rally >= 0.05
-                and pullback >= atr
-                and second_rally >= 2*atr
-                and h[k] >= 0.98*first_high
-                and entry < l[k]
-            ):
-                stop = max(
-                    h[k], first_high
-                ) + 0.1*atr
+                trough = between[
+                    np.argmin(ll[between])
+                ]
 
-                target = pullback_low
+                first_high = hh[peak]
+                pullback_low = ll[trough]
 
-                add(
-                    "二次上涨射击之星",
-                    -1, stop, target
+                first_low = np.min(
+                    ll[:peak+1]
                 )
-                break
+
+                if first_low <= 0:
+                    continue
+
+                first_rally = (
+                    first_high/first_low-1
+                )
+
+                pullback = (
+                    first_high-pullback_low
+                )
+
+                second_rally = (
+                    h[k]-pullback_low
+                )
+
+                if (
+                    first_rally >= 0.05
+                    and pullback >= atr
+                    and second_rally >= 2*atr
+                    and h[k] >= 0.98*first_high
+                    and (k == n-1 or entry < l[k])
+                ):
+                    stop = max(
+                        h[k], first_high
+                    ) + 0.1*atr
+
+                    target = pullback_low
+
+                    if k == n-1:
+                        early("二次上涨射击之星", -1, k, stop, target)
+                    else:
+                        add("二次上涨射击之星", -1, stop, target)
+                    break
 
     return signals
 
@@ -729,27 +718,43 @@ def detect_patterns(df, trend):
 # 报警格式
 # =====================================
 
+STATE = Path("scanner_state.json")
+try:
+    seen = json.loads(STATE.read_text()) if STATE.exists() else {}
+except (ValueError, OSError):
+    seen = {}
+
 def send_signal(symbol, period, signal):
+    stage = signal.get("stage", "突破确认")
+    key = "|".join([symbol,period,signal["pattern"],stage])
+    today = NOW.date().isoformat()
+    previous = seen.get(key, {})
+    # A cooldown also handles small shifts in fitted shape anchors.
+    days = 21 if period == "周线" else 7
+    if previous and (NOW.date()-datetime.fromisoformat(previous["date"]).date()).days < days:
+        return False
+
     direction = (
         "做多"
         if signal["direction"] == 1
-        else "做空"
+        else ("做空" if signal["direction"] == -1 else "待突破")
     )
 
     emoji = (
         "🟢"
         if signal["direction"] == 1
-        else "🔴"
+        else ("🔴" if signal["direction"] == -1 else "🟡")
     )
 
     message = (
         f"{emoji} **{symbol} | {period}**\n"
+        f"阶段：{stage}\n"
         f"形态：{signal['pattern']}\n"
         f"方向：{direction}\n"
         f"参考入场：${signal['entry']}\n"
-        f"参考止损：${signal['stop']}\n"
-        f"理论目标：${signal['target']}\n"
-        f"理论盈亏比：{signal['rr']}:1\n"
+        f"参考止损：{signal['stop'] if signal['stop'] is not None else '待确认'}\n"
+        f"理论目标：{signal['target'] if signal['target'] is not None else '待确认'}\n"
+        f"理论盈亏比：{signal['rr'] if signal['rr'] is not None else '待确认'}\n"
         f"成交量：{signal['volume']}倍\n"
         f"图表：https://www.tradingview.com/"
         f"chart/?symbol={symbol}\n"
@@ -757,6 +762,9 @@ def send_signal(symbol, period, signal):
     )
 
     notify(message)
+    seen[key] = {"date": today, "anchor": signal.get("anchor", today)}
+    STATE.write_text(json.dumps(seen, ensure_ascii=False))
+    return True
 
 
 # =====================================
@@ -788,7 +796,7 @@ def main():
         return
 
     notify(
-        "📊 开始美股成交额前500扫描"
+        "📊 开始美股成交额前800扫描"
     )
 
     symbols = get_symbols()
@@ -815,11 +823,11 @@ def main():
 
     if len(ranking) < TOP_N:
         raise RuntimeError(
-            "有效排名不足500只"
+            "有效排名不足800只"
         )
 
     ranking.to_csv(
-        "top500.csv",
+        "top800.csv",
         index=False
     )
 
@@ -836,7 +844,7 @@ def main():
     if len(history) < TOP_N:
         raise RuntimeError(
             f"仅获取{len(history)}只历史行情，"
-            "未完成500只扫描"
+            "未完成800只扫描"
         )
 
     # 判断本周是否还有交易日
@@ -872,10 +880,7 @@ def main():
         for signal in detect_patterns(
             df, trend
         ):
-            send_signal(
-                symbol, "日线", signal
-            )
-            count += 1
+            count += int(send_signal(symbol, "日线", signal))
 
         # 周线仅在本周最后交易日扫描
         if week_finished:
@@ -914,10 +919,7 @@ def main():
                 for signal in detect_patterns(
                     w, wt
                 ):
-                    send_signal(
-                        symbol, "周线", signal
-                    )
-                    count += 1
+                    count += int(send_signal(symbol, "周线", signal))
 
     notify(
         f"扫描结束\n"
@@ -937,4 +939,3 @@ if __name__ == "__main__":
             f"{type(e).__name__}"
         )
         raise
-
