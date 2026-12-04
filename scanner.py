@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from scipy.signal import find_peaks
 
 # =====================================
-# V2.6 美股成交额前800 日线周线大三角形及VCP监控
+# V2.6.1 美股成交额前800 日线周线大三角形及VCP监控
 # =====================================
 
 TOP_N = 800
@@ -28,12 +28,16 @@ WEEKLY_WINDOWS = (20, 30, 40, 50)
 WEBHOOK = os.getenv("DISCORD_WEBHOOK", "")
 NY = ZoneInfo("America/New_York")
 NOW = datetime.now(NY)
+MANUAL_TEST = (os.getenv("GITHUB_EVENT_NAME", "") == "workflow_dispatch"
+               or os.getenv("SCANNER_TEST", "") == "1")
 
 # =====================================
 # Discord 通知
 # =====================================
 
 def notify(message):
+    if MANUAL_TEST:
+        message = f"🧪 【手动测试】行情截至 {NOW.date():%Y-%m-%d}\n" + message
     print(message, flush=True)
 
     if not WEBHOOK:
@@ -184,10 +188,9 @@ def download_data(symbols, period):
 
                         df = df.sort_index()
 
-                        if NOW.hour < 16:
-                            df = df[
-                                df.index.date < NOW.date()
-                            ]
+                        # NOW is the selected completed session in test mode.
+                        # Always exclude subsequent/unfinished daily bars.
+                        df = df[df.index.date <= NOW.date()]
 
                         if len(df) >= RANK_DAYS:
                             result[s] = df
@@ -273,10 +276,6 @@ def weekly_data(df):
     # 周线只使用已经结束的自然交易周。
     if len(w) and (
         w.index[-1].date() > NOW.date()
-        or (
-            w.index[-1].date() == NOW.date()
-            and NOW.hour < 16
-        )
     ):
         w = w.iloc[:-1]
 
@@ -604,6 +603,8 @@ def chart_png(symbol, period, df, signal):
 
 
 def notify_chart(message, png):
+    if MANUAL_TEST:
+        message = f"🧪 【手动测试】行情截至 {NOW.date():%Y-%m-%d}\n" + message
     print(message, flush=True)
     if not WEBHOOK:
         return
@@ -623,7 +624,7 @@ def send_signal(symbol, period, signal, df):
     previous = seen.get(key, {})
     # A cooldown also handles small shifts in fitted shape anchors.
     days = 21 if period == "周线" else 7
-    if previous and (NOW.date()-datetime.fromisoformat(previous["date"]).date()).days < days:
+    if not MANUAL_TEST and previous and (NOW.date()-datetime.fromisoformat(previous["date"]).date()).days < days:
         return False
 
     direction = (
@@ -679,8 +680,9 @@ def send_signal(symbol, period, signal, df):
                 if len(sessions)>=steps:
                     message += f"\n预计收口交易日：{sessions.index[steps-1]:%Y-%m-%d}"
     notify_chart(message, chart_png(symbol, period, df, signal))
-    seen[key] = {"date": today, "anchor": signal.get("anchor", today)}
-    STATE.write_text(json.dumps(seen, ensure_ascii=False))
+    if not MANUAL_TEST:
+        seen[key] = {"date": today, "anchor": signal.get("anchor", today)}
+        STATE.write_text(json.dumps(seen, ensure_ascii=False))
     return True
 
 
@@ -688,33 +690,43 @@ def send_signal(symbol, period, signal, df):
 # 主程序
 # =====================================
 
+def select_scan_clock(calendar, now, manual):
+    """Select the latest fully completed NYSE session for manual replay.
+    Scheduled runs retain the existing same-day closing guard."""
+    wall = pd.Timestamp(now)
+    if manual:
+        schedule = calendar.schedule(start_date=now.date()-timedelta(days=14),
+                                     end_date=now.date())
+        closed = schedule[schedule["market_close"] + pd.Timedelta(minutes=20) <= wall]
+        if closed.empty:
+            return None, "过去14天没有已结束交易日"
+        d = closed.index[-1].date()
+        # Normalize to 16:20 ET for existing date-based helpers, even on half days.
+        return datetime(d.year, d.month, d.day, 16, 20, tzinfo=NY), ""
+    schedule = calendar.schedule(start_date=now.date(), end_date=now.date())
+    if schedule.empty:
+        return None, "今日休市"
+    if wall < schedule.iloc[0]["market_close"] + pd.Timedelta(minutes=20):
+        return None, "尚未完成收盘等待"
+    return now, ""
+
+
 def main():
+    global NOW
     import pandas_market_calendars as mcal
 
     calendar = mcal.get_calendar("NYSE")
-
-    schedule = calendar.schedule(
-        start_date=NOW.date(),
-        end_date=NOW.date()
-    )
-
-    if schedule.empty:
-        print("今日休市")
+    wall_now = NOW
+    scan_clock, reason = select_scan_clock(calendar, wall_now, MANUAL_TEST)
+    if scan_clock is None:
+        print(reason, flush=True)
+        if MANUAL_TEST:
+            raise RuntimeError(reason)
         return
-
-    close_time = schedule.iloc[0][
-        "market_close"
-    ]
-
-    if pd.Timestamp(NOW) < (
-        close_time + pd.Timedelta(minutes=20)
-    ):
-        print("尚未完成收盘等待")
-        return
-
-    notify(
-        "📊 V2.6 开始美股成交额前800扫描"
-    )
+    NOW = scan_clock
+    print(f"模式：{'手动测试' if MANUAL_TEST else '正常扫描'} | 美东运行时间：{wall_now.isoformat()} | 行情截至：{NOW.date()}", flush=True)
+    notify("📊 V2.6.1 开始美股成交额前800扫描" +
+           ("（日线及最近已收盘周线；不写入预警去重记录）" if MANUAL_TEST else ""))
 
     symbols = get_symbols()
 
@@ -803,8 +815,8 @@ def main():
             else:
                 count += int(send_signal(symbol, "日线", signal, df))
 
-        # 周线仅在本周最后交易日扫描
-        if week_finished:
+        # 正常模式周线仅在本周最后交易日扫描。手动测试同时检查最近已收盘周K。
+        if week_finished or MANUAL_TEST:
             w = df.resample(
                 "W-FRI"
             ).agg({
@@ -814,6 +826,10 @@ def main():
                 "Close": "last",
                 "Volume": "sum"
             }).dropna()
+
+            if MANUAL_TEST and not week_finished and len(w):
+                # Omit this unfinished week even when Yahoo returns partial data.
+                w = w.iloc[:-1]
 
             if len(w) >= 65:
                 ema = w["Close"].ewm(
