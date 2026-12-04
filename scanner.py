@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from scipy.signal import find_peaks
 
 # =====================================
-# V2 美股成交额前800 日线周线监控
+# V2.4 美股成交额前800 日线周线三角形及VCP监控
 # =====================================
 
 TOP_N = 800
@@ -40,7 +40,7 @@ def notify(message):
     for i in range(0, len(message), 1800):
         payload = {
             "content": message[i:i+1800],
-            "allowed_mentions": {"parse": []}
+            "allowed_mentions": {"parse": []}, "flags": 4
         }
 
         for attempt in range(3):
@@ -362,8 +362,71 @@ def make_signal(
 
 
 # =====================================
-# 四大形态识别
+# 三角形专用识别
 # =====================================
+
+def detect_vcp(df, trend):
+    """Three completed contractions; use only bars before the alert bar for fitting."""
+    if len(df) < 65:
+        return []
+    h, l, c, v = (df[k].to_numpy(dtype=float) for k in ("High", "Low", "Close", "Volume"))
+    n = len(df)
+    atr = atr_value(df)
+    avg = np.mean(v[-21:-1])
+    if not np.isfinite(atr) or atr <= 0 or avg <= 0 or trend != 1:
+        return []
+    vr = v[-1] / avg
+    for length in (40, 60, 80, 120):
+        if n <= length:
+            continue
+        base = n-length-1
+        hh, ll = h[base:-1], l[base:-1]
+        peaks = find_peaks(hh, distance=3, prominence=0.6*atr)[0]
+        troughs = find_peaks(-ll, distance=3, prominence=0.6*atr)[0]
+        # Alternate each peak with the deepest trough before the next peak.
+        pairs = []
+        for j, peak in enumerate(peaks):
+            end = peaks[j+1] if j+1 < len(peaks) else length
+            ts = troughs[(troughs > peak) & (troughs < end)]
+            if len(ts):
+                pairs.append((int(peak), int(ts[np.argmin(ll[ts])])) )
+        if len(pairs) < 3:
+            continue
+        pairs = pairs[-3:]
+        pp, tt = map(np.array, zip(*pairs))
+        depths = (hh[pp]-ll[tt])/hh[pp]
+        if not (depths[0] >= .08 and depths[1] <= .75*depths[0]
+                and depths[2] <= .75*depths[1] and .005 <= depths[2] <= .06):
+            continue
+        if not np.all(np.diff(ll[tt]) > 0):
+            continue
+        pivot = float(np.max(hh[pp]))
+        if np.ptp(hh[pp]) > .05*pivot or length-tt[-1] > 8:
+            continue
+        vols = [np.mean(v[base+a:base+b+1]) for a,b in pairs]
+        if not (vols[2] < vols[1] < vols[0] and vols[2] <= .8*avg):
+            continue
+        if np.any(c[base+pp[0]:-1] > pivot) or np.min(l[base+tt[-1]+1:]) < ll[tt[-1]]-.25*atr:
+            continue
+        entry = c[-1]
+        stop = float(ll[tt[-1]]-.1*atr)
+        target = float(pivot + hh[pp[0]]-ll[tt[0]])
+        geometry = dict(kind="vcp", base=base, start=int(pp[0]), length=length,
+                        peaks=pp.tolist(), troughs=tt.tolist(), pivot=pivot,
+                        depths=depths.tolist(), upper=pivot, lower=float(ll[tt[-1]]))
+        if 0 <= pivot-entry <= min(atr, .03*pivot) and entry > c[-2] and vr <= 1.2:
+            signal = dict(pattern="VCP波动收缩", direction=1, entry=round(entry,2),
+                          stop=None, target=None, rr=None, volume=round(vr,2), stage="提前预警")
+        elif entry > pivot and c[-2] <= pivot and vr >= VOL_RATIO:
+            signal = make_signal("VCP波动收缩向上突破", 1, entry, stop, target, vr)
+            if signal is None:
+                continue
+        else:
+            continue
+        signal.update(geometry=geometry, anchor=str(df.index[base+pp[0]].date()))
+        return [signal]
+    return []
+
 
 def detect_patterns(df, trend):
     if len(df) < 65:
@@ -372,7 +435,6 @@ def detect_patterns(df, trend):
     h = df["High"].to_numpy(dtype=float)
     l = df["Low"].to_numpy(dtype=float)
     c = df["Close"].to_numpy(dtype=float)
-    o = df["Open"].to_numpy(dtype=float)
     v = df["Volume"].to_numpy(dtype=float)
 
     n = len(df)
@@ -391,7 +453,7 @@ def detect_patterns(df, trend):
     def add(name, direction, stop, target):
         if vr < VOL_RATIO:
             return
-        if direction != trend and not (name.startswith("W底") or "射击之星" in name or "对称" in name):
+        if direction != trend and "对称" not in name:
             return
 
         signal = make_signal(
@@ -410,84 +472,7 @@ def detect_patterns(df, trend):
             volume=round(vr,2), stage="提前预警", anchor=str(df.index[anchor].date())))
 
     # ---------------------------------
-    # 1. 牛旗形态
-    # ---------------------------------
-
-    for length in range(5, 16):
-        end = n - 1
-        start = end - length
-
-        pole_start = start - 10
-
-        pole_low = np.min(
-            l[pole_start:start]
-        )
-
-        pole_high = h[start]
-
-        pole_height = pole_high - pole_low
-
-        if pole_low <= 0:
-            continue
-
-        if pole_height / pole_low < 0.10:
-            continue
-
-        flag_h = h[start:end]
-        flag_l = l[start:end]
-
-        x = np.arange(length)
-
-        sh, ih = np.polyfit(x, flag_h, 1)
-        sl, il = np.polyfit(x, flag_l, 1)
-
-        if sh >= 0 or sl >= 0:
-            continue
-
-        if abs(sh-sl) > 0.35 * atr:
-            continue
-
-        retracement = (
-            pole_high - np.min(flag_l)
-        )
-
-        if not (
-            0.10 * pole_height
-            <= retracement
-            <= 0.50 * pole_height
-        ):
-            continue
-
-        if (
-            np.mean(v[start:end])
-            >= np.mean(v[pole_start:start])
-        ):
-            continue
-
-        resistance = sh * length + ih
-        prev_resistance = (
-            sh * (length-1) + ih
-        )
-
-        if trend == 1 and 0 <= resistance-entry <= 0.5*atr and entry > c[-2] and entry >= sl*length+il:
-            early("牛旗", 1, start, resistance-atr, resistance+pole_height)
-            break
-
-        if (
-            entry > resistance
-            and c[-2] <= prev_resistance
-        ):
-            stop = resistance - atr
-            target = resistance + pole_height
-
-            add(
-                "牛旗突破",
-                1, stop, target
-            )
-            break
-
-    # ---------------------------------
-    # 2. 三类三角形
+    # 三类三角形
     # ---------------------------------
     for length in [20, 30, 40, 50]:
         hh, ll = h[-length-1:-1], l[-length-1:-1]
@@ -512,206 +497,24 @@ def detect_patterns(df, trend):
         if height<=2*atr or upper<=lower or apex<=length: continue
         x = np.arange(start,length)
         if np.any(c[n-length-1+start:n-1] > sh*x+ih+0.5*atr) or np.any(c[n-length-1+start:n-1] < sl*x+il-0.5*atr): continue
+        geometry = dict(base=n-length-1, start=int(start), apex=float(apex),
+                        sh=float(sh), ih=float(ih), sl=float(sl), il=float(il),
+                        peaks=p.tolist(), troughs=t.tolist(), length=length,
+                        upper=float(upper), lower=float(lower))
         if lower<=entry<=upper and (length-start)/(apex-start)>=0.8 and 0<apex-length<=3:
             early(name,direction,n-length-1+start)
+            signals[-1]["geometry"] = geometry
             break
         if direction>=0 and entry>upper and c[-2]<=sh*(length-1)+ih:
-            add(name+"向上突破",1,upper-atr,upper+height); break
+            add(name+"向上突破",1,upper-atr,upper+height)
+            if signals: signals[-1]["geometry"] = geometry
+            break
         if direction<=0 and entry<lower and c[-2]>=sl*(length-1)+il:
-            add(name+"向下突破",-1,lower+atr,lower-height); break
-
-    # ---------------------------------
-    # 3. W底
-    # ---------------------------------
-
-    length = min(80, n-1)
-
-    lows = l[-length-1:-1]
-    highs = h[-length-1:-1]
-    closes = c[-length-1:-1]
-
-    bottoms, _ = find_peaks(
-        -lows,
-        distance=8,
-        prominence=atr
-    )
-
-    # Second bottom can be the current bar; no future bars required.
-    for b2 in range(n-3,n):
-        if l[b2] != min(l[b2-2:]): continue
-        for b1 in range(max(5,b2-60),b2-9):
-            if l[b1] != min(l[b1-2:b1+3]): continue
-            if abs(l[b1]-l[b2])/l[b1]>0.03: continue
-            neck=max(h[b1:b2+1]); bottom=min(l[b1],l[b2])
-            if neck/bottom<1.08 or max(h[max(0,b1-15):b1])<l[b1]*1.08: continue
-            body=abs(c[-1]-o[-1]); span=h[-1]-l[-1]
-            reversal=(c[-1]>h[-2] or (span>0 and min(c[-1],o[-1])-l[-1]>=2*max(body,0.01) and c[-1]>=l[-1]+0.6*span) or (c[-1]>o[-1] and c[-2]<o[-2] and o[-1]<=c[-2] and c[-1]>=o[-2]))
-            stop=bottom-0.25*atr
-            if reversal and v[b2]<=np.mean(v[b2-10:b2]) and entry>stop and (neck-entry)/(entry-stop)>=MIN_RR:
-                early("W底",1,b1,stop,neck); break
-        else: continue
-        break
-    found = False
-
-    for j in range(
-        len(bottoms)-1, 0, -1
-    ):
-        b2 = bottoms[j]
-
-        for i in range(j-1, -1, -1):
-            b1 = bottoms[i]
-
-            gap = b2-b1
-
-            if not 10 <= gap <= 60:
-                continue
-
-            low1 = lows[b1]
-            low2 = lows[b2]
-
-            if low1 <= 0:
-                continue
-
-            if (
-                abs(low1-low2)/low1
-                > 0.03
-            ):
-                continue
-
-            if b1 < 5:
-                continue
-
-            if (
-                np.max(
-                    highs[max(0,b1-15):b1]
-                ) < low1 * 1.08
-            ):
-                continue
-
-            neckline = np.max(
-                highs[b1:b2+1]
-            )
-
-            bottom = min(low1, low2)
-            height = neckline-bottom
-
-            if height/bottom < 0.08:
-                continue
-
-            if np.min(
-                lows[b2:]
-            ) < bottom-0.25*atr:
-                continue
-
-            if np.any(
-                closes[b2+1:] > neckline
-            ):
-                continue
-
-            if (
-                entry > neckline
-                and c[-2] <= neckline
-            ):
-                stop = neckline-atr
-                target = neckline+height
-
-                add(
-                    "W底颈线突破",
-                    1, stop, target
-                )
-
-                found = True
-                break
-
-        if found:
+            add(name+"向下突破",-1,lower+atr,lower-height)
+            if signals: signals[-1]["geometry"] = geometry
             break
 
-    # ---------------------------------
-    # 4. 二次上涨射击之星
-    # ---------------------------------
-
-    for k in (n-1, n-2):
-
-        body = abs(c[k]-o[k])
-        upper = h[k]-max(c[k],o[k])
-        lower = min(c[k],o[k])-l[k]
-        total = h[k]-l[k]
-
-        shooting_star = (
-            total >= 0.8*atr
-            and upper >= 2*max(body,0.01)
-            and upper >= 0.55*total
-            and lower <= 0.20*total
-            and body <= 0.35*total
-        )
-
-        if shooting_star:
-            start = k-30
-            hh = h[start:k]
-            ll = l[start:k]
-
-            peaks, _ = find_peaks(
-                hh, distance=5
-            )
-
-            troughs, _ = find_peaks(
-                -ll, distance=5
-            )
-
-            for peak in reversed(peaks):
-                between = troughs[
-                    troughs > peak
-                ]
-
-                if not len(between):
-                    continue
-
-                trough = between[
-                    np.argmin(ll[between])
-                ]
-
-                first_high = hh[peak]
-                pullback_low = ll[trough]
-
-                first_low = np.min(
-                    ll[:peak+1]
-                )
-
-                if first_low <= 0:
-                    continue
-
-                first_rally = (
-                    first_high/first_low-1
-                )
-
-                pullback = (
-                    first_high-pullback_low
-                )
-
-                second_rally = (
-                    h[k]-pullback_low
-                )
-
-                if (
-                    first_rally >= 0.05
-                    and pullback >= atr
-                    and second_rally >= 2*atr
-                    and h[k] >= 0.98*first_high
-                    and (k == n-1 or entry < l[k])
-                ):
-                    stop = max(
-                        h[k], first_high
-                    ) + 0.1*atr
-
-                    target = pullback_low
-
-                    if k == n-1:
-                        early("二次上涨射击之星", -1, k, stop, target)
-                    else:
-                        add("二次上涨射击之星", -1, stop, target)
-                    break
-
-    return signals
+    return signals + detect_vcp(df, trend)
 
 
 # =====================================
@@ -724,7 +527,68 @@ try:
 except (ValueError, OSError):
     seen = {}
 
-def send_signal(symbol, period, signal):
+def chart_png(symbol, period, df, signal):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Rectangle
+    g = signal["geometry"]
+    base, start, length = g["base"], g["start"], g["length"]
+    left = max(0, base + start - 8)
+    fig, ax = plt.subplots(figsize=(11, 5.5), facecolor="#101827")
+    try:
+        ax.set_facecolor("#101827")
+        for i in range(left, len(df)):
+            o,h,l,c = df.iloc[i][["Open","High","Low","Close"]]
+            color = "#26b69a" if c >= o else "#ef5350"
+            ax.vlines(i, l, h, color=color, linewidth=1)
+            ax.add_patch(Rectangle((i-.3,min(o,c)),.6,max(abs(c-o),1e-8),color=color))
+        if g.get("kind") == "vcp":
+            end = length
+            ax.hlines(g["pivot"], base+start, base+length, color="#559bff", lw=2, label="Pivot")
+            for j,(p,t) in enumerate(zip(g["peaks"],g["troughs"])):
+                px,tx=base+p,base+t
+                ph,tl=df["High"].iloc[px],df["Low"].iloc[tx]
+                ax.plot([px,tx],[ph,tl],color="#559bff",lw=2)
+                ax.scatter([px,tx],[ph,tl],facecolors="none",edgecolors="#78c6ff",s=65,zorder=5)
+                ax.annotate(f"{g['depths'][j]:.1%}",(tx,tl),color="#eab54b",xytext=(0,-12),textcoords="offset points")
+            ax.axvline(base+length,color="#eab54b",ls="--",label="Alert bar")
+        else:
+            end = min(g["apex"], length+8)
+            x = np.array([start,length])
+            for slope, intercept, points, column in [(g["sh"],g["ih"],g["peaks"],"High"),(g["sl"],g["il"],g["troughs"],"Low")]:
+                ax.plot(base+x,slope*x+intercept,color="#559bff",lw=2)
+                ext=np.array([length,end]); ax.plot(base+ext,slope*ext+intercept,color="#559bff",ls="--")
+                ix=np.array(points)+base
+                ax.scatter(ix,df[column].iloc[ix],facecolors="none",edgecolors="#78c6ff",s=65,zorder=5)
+            ax.axvline(base+length,color="#eab54b",ls="--",label="Alert bar")
+            if g["apex"] <= length+8:
+                ax.scatter(base+g["apex"],g["sh"]*g["apex"]+g["ih"],color="#eab54b",label="Theoretical apex")
+        ticks=np.unique(np.linspace(left,len(df)-1,7,dtype=int))
+        ax.set_xticks(ticks, [df.index[i].strftime("%Y-%m-%d") for i in ticks],rotation=20)
+        ax.set_xlim(left-1,base+end+1)
+        ax.tick_params(colors="#cbd5e1"); ax.grid(alpha=.15)
+        ax.set_title(f"{symbol} | {'Daily' if period == '日线' else 'Weekly'} | {df.index[-1]:%Y-%m-%d}",color="white")
+        ax.legend(loc="best",facecolor="#e2e8f0")
+        fig.tight_layout(); buf=io.BytesIO(); fig.savefig(buf,format="png",dpi=140,facecolor=fig.get_facecolor()); return buf.getvalue()
+    finally:
+        plt.close(fig)
+
+
+def notify_chart(message, png):
+    print(message, flush=True)
+    if not WEBHOOK:
+        return
+    payload={"content":message,"flags":4,"allowed_mentions":{"parse":[]}}
+    for attempt in range(3):
+        r=requests.post(WEBHOOK,data={"payload_json":json.dumps(payload)},files={"files[0]":("pattern.png",png,"image/png")},timeout=60)
+        if r.status_code == 429:
+            time.sleep(float(r.json().get("retry_after",3))); continue
+        r.raise_for_status(); time.sleep(1); return
+    raise RuntimeError("Discord chart upload rate limited")
+
+
+def send_signal(symbol, period, signal, df):
     stage = signal.get("stage", "突破确认")
     key = "|".join([symbol,period,signal["pattern"],stage])
     today = NOW.date().isoformat()
@@ -761,7 +625,28 @@ def send_signal(symbol, period, signal):
         f"仅为形态筛选信号"
     )
 
-    notify(message)
+    g = signal["geometry"]
+    if g.get("kind") == "vcp":
+        message += ("\n三次回调幅度：" + " → ".join(f"{d:.1%}" for d in g["depths"])
+                    + f"\n压力位：${g['pivot']:.2f} | 最后收缩低点：${g['lower']:.2f}"
+                    + f"\n形态长度：{g['length']-g['start']+1}根K线")
+    else:
+        remaining = g["apex"]-g["length"]
+        message += (f"\n形态长度：{g['length']-g['start']+1}根K线"
+                    f"\n当前上轨：${g['upper']:.2f} | 下轨：${g['lower']:.2f}"
+                    f"\n距理论交点：{remaining:.2f}根K线")
+        import pandas_market_calendars as mcal
+        steps = int(np.ceil(remaining))
+        if 0 < steps <= 260:
+            if period == "周线":
+                date = df.index[-1] + pd.Timedelta(weeks=steps)
+                message += f"\n预计收口周：{date:%Y-%m-%d}（周五标签）"
+            else:
+                cal = mcal.get_calendar("NYSE")
+                sessions = cal.schedule(start_date=df.index[-1]+pd.Timedelta(days=1), end_date=df.index[-1]+pd.Timedelta(days=steps*3+14))
+                if len(sessions)>=steps:
+                    message += f"\n预计收口交易日：{sessions.index[steps-1]:%Y-%m-%d}"
+    notify_chart(message, chart_png(symbol, period, df, signal))
     seen[key] = {"date": today, "anchor": signal.get("anchor", today)}
     STATE.write_text(json.dumps(seen, ensure_ascii=False))
     return True
@@ -863,6 +748,7 @@ def main():
 
     count = 0
     skipped = []
+    pending_vcp = []
 
     for symbol in top_symbols:
         df = history[symbol]
@@ -880,7 +766,10 @@ def main():
         for signal in detect_patterns(
             df, trend
         ):
-            count += int(send_signal(symbol, "日线", signal))
+            if signal["geometry"].get("kind") == "vcp":
+                pending_vcp.append((symbol, "日线", signal, df))
+            else:
+                count += int(send_signal(symbol, "日线", signal, df))
 
         # 周线仅在本周最后交易日扫描
         if week_finished:
@@ -919,7 +808,13 @@ def main():
                 for signal in detect_patterns(
                     w, wt
                 ):
-                    count += int(send_signal(symbol, "周线", signal))
+                    if signal["geometry"].get("kind") == "vcp":
+                        pending_vcp.append((symbol, "周线", signal, w))
+                    else:
+                        count += int(send_signal(symbol, "周线", signal, w))
+
+    for args in pending_vcp:
+        count += int(send_signal(*args))
 
     notify(
         f"扫描结束\n"
