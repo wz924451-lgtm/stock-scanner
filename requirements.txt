@@ -4,3 +4,4 @@ pandas
 yfinance
 scipy
 pandas_market_calendars
+matplotlib
