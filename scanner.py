@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from scipy.signal import find_peaks
 
 # =====================================
-# V2.4 美股成交额前800 日线周线三角形及VCP监控
+# V2.6 美股成交额前800 日线周线大三角形及VCP监控
 # =====================================
 
 TOP_N = 800
@@ -22,6 +22,8 @@ VOL_RATIO = 1.5
 MIN_RR = 2.0
 BATCH_SIZE = 80
 MIN_COVERAGE = 0.90
+DAILY_WINDOWS = (20, 30, 40, 50, 60, 80, 100, 120, 150)
+WEEKLY_WINDOWS = (20, 30, 40, 50)
 
 WEBHOOK = os.getenv("DISCORD_WEBHOOK", "")
 NY = ZoneInfo("America/New_York")
@@ -428,93 +430,119 @@ def detect_vcp(df, trend):
     return []
 
 
-def detect_patterns(df, trend):
+def triangle_distances(length):
+    """Small structures keep the original 4-bar spacing.
+    Long structures additionally test a coarser pivot spacing."""
+    first = 4 if length <= 50 else length // 10
+    second = max(first, length // 6)
+    return (first,) if first == second else (first, second)
+
+
+def alternating_count(peaks, troughs):
+    """Count high/low alternations. A bar that is both is ambiguous."""
+    p, t = set(map(int, peaks)), set(map(int, troughs))
+    last, count = 0, 0
+    for x in sorted(p ^ t):
+        side = 1 if x in p else -1
+        if side != last:
+            count += 1
+            last = side
+    return count
+
+
+def detect_patterns(df, trend, weekly=False):
     if len(df) < 65:
         return []
 
-    h = df["High"].to_numpy(dtype=float)
-    l = df["Low"].to_numpy(dtype=float)
-    c = df["Close"].to_numpy(dtype=float)
-    v = df["Volume"].to_numpy(dtype=float)
-
+    h, l, c, v = (df[k].to_numpy(dtype=float) for k in ("High", "Low", "Close", "Volume"))
     n = len(df)
     entry = c[-1]
     atr = atr_value(df)
     avg_volume = np.mean(v[-21:-1])
-
-    if avg_volume <= 0 or atr <= 0:
+    if not np.isfinite(atr) or atr <= 0 or not np.isfinite(avg_volume) or avg_volume <= 0:
+        return []
+    vr = v[-1] / avg_volume
+    if not np.isfinite(vr):
         return []
 
-    vr = v[-1] / avg_volume
+    best_signal, best_rank = None, None
+    windows = WEEKLY_WINDOWS if weekly else DAILY_WINDOWS
 
+    # The signal bar does not participate in fitting. Examine all eligible
+    # windows, prioritizing six alternating touches, then actual span.
+    for length in windows:
+        if n <= length:
+            continue
+        base = n - length - 1
+        hh, ll = h[base:-1], l[base:-1]
+        for distance in triangle_distances(length):
+            p = find_peaks(hh, distance=distance)[0][-3:]
+            t = find_peaks(-ll, distance=distance)[0][-3:]
+            if len(p) < 2 or len(t) < 2:
+                continue
+            sh, ih = np.polyfit(p, hh[p], 1)
+            sl, il = np.polyfit(t, ll[t], 1)
+            flat_h = np.ptp(hh[p]) <= 0.015*np.mean(hh[p])
+            flat_l = np.ptp(ll[t]) <= 0.015*np.mean(ll[t])
+            if flat_h and sl > 0 and not flat_l:
+                sh, ih, name, direction = 0., np.mean(hh[p]), "上升三角形", 1
+            elif flat_l and sh < 0 and not flat_h:
+                sl, il, name, direction = 0., np.mean(ll[t]), "下降三角形", -1
+            elif sh < 0 and sl > 0 and not flat_h and not flat_l:
+                name, direction = "对称三角形", 0
+            else:
+                continue
+            if sl <= sh:
+                continue
+            start = int(min(p[0], t[0]))
+            apex = (ih-il)/(sl-sh)
+            height = (sh-sl)*start+ih-il
+            upper, lower = sh*length+ih, sl*length+il
+            if height <= 2*atr or upper <= lower or apex <= length:
+                continue
+            x = np.arange(start, length)
+            closes = c[base+start:n-1]
+            if np.any(closes > sh*x+ih+0.5*atr) or np.any(closes < sl*x+il-0.5*atr):
+                continue
 
-    signals = []
+            alt = alternating_count(p, t)
+            full = len(p) == 3 and len(t) == 3 and alt == 6
+            span = length - start
+            progress = span/(apex-start)
+            signal = None
+            early = lower <= entry <= upper and progress >= 0.8 and 0 < apex-length <= 3
+            if early:
+                signal = dict(pattern=name, direction=direction, entry=round(entry,2),
+                              stop=None, target=None, rr=None, volume=round(vr,2),
+                              stage="提前预警")
+            else:
+                up = direction >= 0 and entry > upper and c[-2] <= sh*(length-1)+ih
+                dn = direction <= 0 and entry < lower and c[-2] >= sl*(length-1)+il
+                if (up or dn) and vr >= VOL_RATIO:
+                    d = 1 if up else -1
+                    if direction == 0 or d == trend:
+                        stop = upper-atr if up else lower+atr
+                        target = upper+height if up else lower-height
+                        signal = make_signal(name+("向上突破" if up else "向下突破"),
+                                             d, entry, stop, target, vr)
+            if signal is None:
+                continue
 
-    def add(name, direction, stop, target):
-        if vr < VOL_RATIO:
-            return
-        if direction != trend and "对称" not in name:
-            return
+            # Prioritize completed 3-high/3-low geometries. A smaller valid
+            # 2-touch structure is still eligible when no larger full structure alerts.
+            # Tie order mirrors the Pine indicator exactly.
+            rank = (int(full), span, alt, int(early), -length, -distance)
+            if best_rank is None or rank > best_rank:
+                geometry = dict(base=base, start=start, apex=float(apex),
+                                sh=float(sh), ih=float(ih), sl=float(sl), il=float(il),
+                                peaks=p.tolist(), troughs=t.tolist(), length=length,
+                                upper=float(upper), lower=float(lower),
+                                distance=distance, alternations=alt,
+                                full_three_wave=bool(full), progress=float(progress))
+                signal.update(geometry=geometry, anchor=str(df.index[base+start].date()))
+                best_signal, best_rank = signal, rank
 
-        signal = make_signal(
-            name, direction, entry,
-            stop, target, vr
-        )
-
-        if signal:
-            signals.append(signal)
-
-    def early(name, direction, anchor, stop=None, target=None):
-        # Compare previous bar as well as persistent state to suppress repeats.
-        signals.append(dict(pattern=name, direction=direction, entry=round(entry,2),
-            stop=None if stop is None else round(stop,2),
-            target=None if target is None else round(target,2), rr=None,
-            volume=round(vr,2), stage="提前预警", anchor=str(df.index[anchor].date())))
-
-    # ---------------------------------
-    # 三类三角形
-    # ---------------------------------
-    for length in [20, 30, 40, 50]:
-        hh, ll = h[-length-1:-1], l[-length-1:-1]
-        p = find_peaks(hh, distance=4)[0][-3:]
-        t = find_peaks(-ll, distance=4)[0][-3:]
-        if len(p)<2 or len(t)<2: continue
-        sh, ih = np.polyfit(p, hh[p], 1)
-        sl, il = np.polyfit(t, ll[t], 1)
-        flat_h = np.ptp(hh[p]) <= 0.015*np.mean(hh[p])
-        flat_l = np.ptp(ll[t]) <= 0.015*np.mean(ll[t])
-        if flat_h and sl>0 and not flat_l:
-            sh, ih, name, direction = 0., np.mean(hh[p]), "上升三角形", 1
-        elif flat_l and sh<0 and not flat_h:
-            sl, il, name, direction = 0., np.mean(ll[t]), "下降三角形", -1
-        elif sh<0 and sl>0 and not flat_h and not flat_l:
-            name, direction = "对称三角形", 0
-        else: continue
-        if sl<=sh: continue
-        start = min(p[0],t[0]); apex = (ih-il)/(sl-sh)
-        height = (sh-sl)*start+ih-il
-        upper, lower = sh*length+ih, sl*length+il
-        if height<=2*atr or upper<=lower or apex<=length: continue
-        x = np.arange(start,length)
-        if np.any(c[n-length-1+start:n-1] > sh*x+ih+0.5*atr) or np.any(c[n-length-1+start:n-1] < sl*x+il-0.5*atr): continue
-        geometry = dict(base=n-length-1, start=int(start), apex=float(apex),
-                        sh=float(sh), ih=float(ih), sl=float(sl), il=float(il),
-                        peaks=p.tolist(), troughs=t.tolist(), length=length,
-                        upper=float(upper), lower=float(lower))
-        if lower<=entry<=upper and (length-start)/(apex-start)>=0.8 and 0<apex-length<=3:
-            early(name,direction,n-length-1+start)
-            signals[-1]["geometry"] = geometry
-            break
-        if direction>=0 and entry>upper and c[-2]<=sh*(length-1)+ih:
-            add(name+"向上突破",1,upper-atr,upper+height)
-            if signals: signals[-1]["geometry"] = geometry
-            break
-        if direction<=0 and entry<lower and c[-2]>=sl*(length-1)+il:
-            add(name+"向下突破",-1,lower+atr,lower-height)
-            if signals: signals[-1]["geometry"] = geometry
-            break
-
-    return signals + detect_vcp(df, trend)
+    return ([best_signal] if best_signal is not None else []) + detect_vcp(df, trend)
 
 
 # =====================================
@@ -626,6 +654,7 @@ def send_signal(symbol, period, signal, df):
     )
 
     g = signal["geometry"]
+    message += f"\n信号K线日期：{df.index[-1]:%Y-%m-%d}"
     if g.get("kind") == "vcp":
         message += ("\n三次回调幅度：" + " → ".join(f"{d:.1%}" for d in g["depths"])
                     + f"\n压力位：${g['pivot']:.2f} | 最后收缩低点：${g['lower']:.2f}"
@@ -633,6 +662,9 @@ def send_signal(symbol, period, signal, df):
     else:
         remaining = g["apex"]-g["length"]
         message += (f"\n形态长度：{g['length']-g['start']+1}根K线"
+                    f"\n识别窗口：{g['length']}根 | 波段间隔：{g['distance']}根"
+                    f"\n高点{len(g['peaks'])}个 / 低点{len(g['troughs'])}个 | 交替{g['alternations']}次"
+                    f"\n完整三浪：{'是' if g['full_three_wave'] else '否'} | 收敛进度：{g['progress']:.1%}"
                     f"\n当前上轨：${g['upper']:.2f} | 下轨：${g['lower']:.2f}"
                     f"\n距理论交点：{remaining:.2f}根K线")
         import pandas_market_calendars as mcal
@@ -681,7 +713,7 @@ def main():
         return
 
     notify(
-        "📊 开始美股成交额前800扫描"
+        "📊 V2.6 开始美股成交额前800扫描"
     )
 
     symbols = get_symbols()
@@ -806,7 +838,7 @@ def main():
                     wt = -1
 
                 for signal in detect_patterns(
-                    w, wt
+                    w, wt, weekly=True
                 ):
                     if signal["geometry"].get("kind") == "vcp":
                         pending_vcp.append((symbol, "周线", signal, w))
