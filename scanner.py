@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from scipy.signal import find_peaks
 
 # =====================================
-# V2.8 美股成交额前800 日线周线·原三角形/VCP + 长横盘突破 + 跳空十字星监控
+# V3.0 美股成交额前800 日线周线·长周期三角形/VCP + 全历史长箱体突破
 # =====================================
 
 TOP_N = 800
@@ -22,22 +22,20 @@ VOL_RATIO = 1.5
 MIN_RR = 2.0
 BATCH_SIZE = 80
 MIN_COVERAGE = 0.90
-DAILY_WINDOWS = (20, 30, 40, 50, 60, 80, 100, 120, 150)
-WEEKLY_WINDOWS = (12, 15, 20, 30, 40, 50)
-DAILY_MIN_SPAN = 20
-WEEKLY_MIN_SPAN = 10
-DAILY_FOCUS_SPAN = 40
-WEEKLY_FOCUS_SPAN = 15
+DAILY_WINDOWS = (30, 40, 50, 60, 80, 100, 120, 150, 200, 250, 350, 500, 750)
+WEEKLY_WINDOWS = (15, 20, 30, 40, 50, 65, 80, 104, 130, 156, 208, 260)
+DAILY_MIN_SPAN = 30
+WEEKLY_MIN_SPAN = 15
+DAILY_FOCUS_SPAN = 60
+WEEKLY_FOCUS_SPAN = 26
 
 # 新增形态：用户指定最少30根已完成的横盘K线，不计突破K线。
 BOX_MIN_BARS = 30
 BOX_MAX_WIDTH = 0.15  # 箱体高低差 / 箱底，最多15%
 BOX_TOUCH_BAND = 0.15  # 接近上下沿的区间宽度比例
 BOX_MAX_DRIFT = 0.25  # 前后各1/3收盘中位数的差不超过箱体高度25%
-GAP_MIN = 0.08       # 高开相对前收严格大于8%
-GAP_MIN_AGE = 4
-GAP_MAX_AGE = 20
-DOJI_MAX_BODY = 0.10  # 实体 <= 当日高低差的10%
+# 箱体长度没有人为上限。行情源可提供的完整历史即实际边界。
+BOX_HISTORY_PERIOD = "max"
 
 WEBHOOK = os.getenv("DISCORD_WEBHOOK", "")
 NY = ZoneInfo("America/New_York")
@@ -436,40 +434,44 @@ def detect_vcp(df, trend):
 
 
 def detect_box_breakout(df):
-    """横盘区间只用信号日之前的数据，缩短窗口不能低于30根。
-    取最长合格箱体，收盘首次越过完整高低沿才纳入统计。
-    不额外限制趋势、放量或盈亏比；成交量仅显示。
+    """最长合格箱体：至少30根完整K线，突破K线不参与拟合。
+    没有最长根数限制。宽度、触边、横向漂移等原有质量规则不变。
     """
     n = len(df)
     if n <= BOX_MIN_BARS:
         return []
     h,l,c,v = (df[k].to_numpy(dtype=float) for k in ("High","Low","Close","Volume"))
+    if not np.isfinite(c[-1]):
+        return []
     avg = np.mean(v[-21:-1])
     vr = round(float(v[-1]/avg),2) if np.isfinite(avg) and avg>0 else None
-    # Every integer span is checked, rather than just a few selected lengths.
-    for length in range(n-1, BOX_MIN_BARS-1,-1):
-        base=n-length-1
+    # 从突破前一根向过去累积边界，O(n)预筛选全部长度。
+    # 再按最长优先检验原始几何条件，不限制形态根数。
+    valid = np.logical_and.reduce((np.isfinite(h[:-1]), np.isfinite(l[:-1]), np.isfinite(c[:-1])))
+    suffix_valid = np.logical_and.accumulate(valid[::-1])[::-1]
+    upper_all = np.maximum.accumulate(h[:-1][::-1])[::-1]
+    lower_all = np.minimum.accumulate(l[:-1][::-1])[::-1]
+    widths = upper_all-lower_all
+    up = (c[-1]>upper_all) & (c[-2]<=upper_all)
+    down = (c[-1]<lower_all) & (c[-2]>=lower_all)
+    # Never divide by invalid/zero lower price.
+    eligible = (suffix_valid & (lower_all>0) & (widths>0)
+                & (widths<=BOX_MAX_WIDTH*lower_all)
+                & (up|down) & ((n-1-np.arange(n-1))>=BOX_MIN_BARS))
+    for base in np.flatnonzero(eligible):
+        length=n-1-base
         hh,ll,cc=h[base:-1],l[base:-1],c[base:-1]
-        if not np.isfinite(np.concatenate([hh,ll,cc,c[-1:]])).all():
-            continue
-        upper,lower=float(hh.max()),float(ll.min())
+        upper,lower=float(upper_all[base]),float(lower_all[base])
         width=upper-lower
-        if lower<=0 or width<=0 or width/lower>BOX_MAX_WIDTH:
-            continue
-        direction = 1 if c[-1]>upper and c[-2]<=upper else (-1 if c[-1]<lower and c[-2]>=lower else 0)
-        if not direction:
-            continue
-        # Upper and lower edges each touched at least twice, >=5 bars apart.
+        direction=1 if up[base] else -1
         near_high=np.flatnonzero(hh>=upper-width*BOX_TOUCH_BAND)
         near_low=np.flatnonzero(ll<=lower+width*BOX_TOUCH_BAND)
         if (len(near_high)<2 or len(near_low)<2 or
                 near_high[-1]-near_high[0]<5 or near_low[-1]-near_low[0]<5):
             continue
-        # Avoid classifying one steady directional trend as a horizontal box.
         third=length//3
         if abs(np.median(cc[:third])-np.median(cc[-third:]))>BOX_MAX_DRIFT*width:
             continue
-        # Both edges must be represented in both halves, not just one outlier.
         mid=length//2
         if not (near_high[0]<mid<=near_high[-1] and near_low[0]<mid<=near_low[-1]):
             continue
@@ -477,63 +479,18 @@ def detect_box_breakout(df):
                      direction=direction,entry=round(float(c[-1]),2),stop=None,target=None,rr=None,
                      volume=vr,stage="突破确认",
                      anchor=str(df.index[base].date()),
-                     geometry=dict(kind="box",base=base,start=0,length=length,
+                     geometry=dict(kind="box",base=int(base),start=0,length=int(length),
                                    upper=upper,lower=lower,width_pct=width/lower))]
-    return []
-
-
-def detect_gap_doji(df, session_index=None):
-    """Current completed daily candle only. Gap day is 4–20 trading sessions ago.
-    Opening gain >8% vs previous close AND up gap remains at the gap day's low.
-    Later gap filling is not a filter. Doji is neutral, not a direction signal.
-    """
-    if len(df)<GAP_MIN_AGE+2:
-        return []
-    o,h,l,c,v=(df[k].to_numpy(dtype=float) for k in ("Open","High","Low","Close","Volume"))
-    span=h[-1]-l[-1]
-    if not np.isfinite([o[-1],h[-1],l[-1],c[-1]]).all() or span<=0:
-        return []
-    body=abs(c[-1]-o[-1])/span
-    if body>DOJI_MAX_BODY:
-        return []
-    avg=np.mean(v[-21:-1])
-    vr=round(float(v[-1]/avg),2) if np.isfinite(avg) and avg>0 else None
-    # Actual exchange sessions when supplied: don't count missing ticker bars as days.
-    sessions=None if session_index is None else {pd.Timestamp(d).date():i for i,d in enumerate(session_index)}
-    current=len(df)-1
-    today=df.index[-1].date()
-    if sessions is not None and today not in sessions:
-        return []
-    # For each candidate ensure prior candle really is the preceding session.
-    for j in range(current-1,0,-1):
-        d=df.index[j].date()
-        if sessions is None:
-            age=current-j
-        else:
-            if d not in sessions: continue
-            age=sessions[today]-sessions[d]
-        if age>GAP_MAX_AGE: break
-        if age<GAP_MIN_AGE: continue
-        if sessions is not None and sessions.get(df.index[j-1].date())!=sessions[d]-1:
-            continue
-        if not np.isfinite([o[j],l[j],h[j-1],c[j-1]]).all() or c[j-1]<=0:
-            continue
-        gain=o[j]/c[j-1]-1
-        if gain<=GAP_MIN+1e-12 or l[j]<=h[j-1]:
-            continue
-        return [dict(pattern="跳空高开后十字星",direction=0,entry=round(float(c[-1]),2),
-                     stop=None,target=None,rr=None,volume=vr,stage="十字星观察",
-                     anchor=str(df.index[j].date()),
-                     geometry=dict(kind="gap_doji",base=j-1,start=0,length=current-j+1,
-                                   gap_index=j,gap_date=str(d),age=age,gap_pct=gain,
-                                   upper=float(l[j]),lower=float(h[j-1]),body_pct=body))]
     return []
 
 
 def triangle_distances(length):
     # Multi-scale search: finer pivots plus coarser, major swing pivots.
-    return tuple(sorted({4, max(4, length // 12), max(4, length // 8),
-                         max(4, length // 6)}))
+    # Long windows use proportionate spacing to avoid thousands of noisy
+    # intrawindow pivot pairs; the original distances remain for short windows.
+    fine = max(4, length // 50)
+    return tuple(sorted({fine, max(fine, length // 12), max(fine, length // 8),
+                         max(fine, length // 6)}))
 
 
 def alternating_count(peaks, troughs):
@@ -624,7 +581,7 @@ def line_candidates(pivots, values, closes, atr, upper, min_span):
     return out
 
 
-def detect_patterns(df, trend, weekly=False, stats=None, symbol=None):
+def detect_patterns(df, trend, weekly=False, stats=None, symbol=None, include_vcp=True):
     """Find long, valid triangles; rank alerts by actual shape span.
     Stats count geometric candidates even if no strict alert is triggered.
     """
@@ -659,8 +616,12 @@ def detect_patterns(df, trend, weekly=False, stats=None, symbol=None):
     min_span = WEEKLY_MIN_SPAN if weekly else DAILY_MIN_SPAN
     focus_span = WEEKLY_FOCUS_SPAN if weekly else DAILY_FOCUS_SPAN
 
+    # Include the longest available partial window for young listings.
+    windows = sorted(set(windows) | {min(n-1, max(windows))})
     # The signal bar never participates in fitting, peak detection, or ATR.
     for length in windows:
+        if length < min_span:
+            continue
         if n <= length:
             continue
         base = n - length - 1
@@ -783,7 +744,7 @@ def detect_patterns(df, trend, weekly=False, stats=None, symbol=None):
                                       best_signal is not None and best_signal['geometry'] is best_geometry))
 
     # Preserve VCP as the secondary pattern; its algorithm stays unchanged.
-    return ([best_signal] if best_signal is not None else []) + detect_vcp(df, trend)
+    return ([best_signal] if best_signal is not None else []) + (detect_vcp(df, trend) if include_vcp else [])
 
 
 # =====================================
@@ -793,8 +754,143 @@ def detect_patterns(df, trend, weekly=False, stats=None, symbol=None):
 STATE = Path("scanner_state.json")
 try:
     seen = json.loads(STATE.read_text()) if STATE.exists() else {}
-except (ValueError, OSError):
-    seen = {}
+except (ValueError, OSError) as exc:
+    raise RuntimeError("scanner_state.json 无法读取，停止以免覆盖历史") from exc
+
+# =====================================
+# 15/21 trading-session directional outcome tracking (not a trading backtest).
+# Uses existing persisted scanner_state.json so the workflow need not change.
+# =====================================
+DIRECTION_STATE_KEY = "__direction_tracking_v1__"
+HORIZONS = (15, 21)
+
+
+def direction_records():
+    records = seen.setdefault(DIRECTION_STATE_KEY, {})
+    if not isinstance(records, dict):
+        raise ValueError("方向跟踪记录格式不正确")
+    return records
+
+
+def save_state():
+    tmp = STATE.with_name(STATE.name + ".tmp")
+    tmp.write_text(json.dumps(seen, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+    tmp.replace(STATE)
+
+
+def direction_family(signal):
+    pattern = signal["pattern"]
+    return pattern.replace("向上突破", "").replace("向下突破", "")
+
+
+def record_direction(symbol, period, signal, df):
+    # Scheduled notifications only; manual replay does not pollute statistics.
+    if MANUAL_TEST or not WEBHOOK:
+        return
+    stage = signal.get("stage", "突破确认")
+    day = NOW.date().isoformat()  # actual completed session, even on holiday-shortened weeks
+    bias = int(signal["direction"])
+    close = float(df["Close"].iloc[-1])
+    if not np.isfinite(close) or close <= 0:
+        return
+    family = direction_family(signal)
+    key = "|".join((symbol, period, family, stage, str(bias), day))
+    direction_records().setdefault(key, dict(
+        symbol=symbol, period=period, family=family, stage=stage,
+        direction=bias, signal_date=day, signal_close=close, outcomes={}))
+
+
+def refresh_direction(history, calendar):
+    records = direction_records()
+    pending = [r for r in records.values() if r["direction"] in (-1, 1)
+               and any(str(h) not in r["outcomes"] for h in HORIZONS)]
+    if not pending:
+        return
+    # Even if the original symbol drops out of the current top 800, continue
+    # observing the original cohort. Never substitute another trading day's close.
+    missing = sorted({r["symbol"] for r in pending if r["symbol"] not in history})
+    extra = download_data(missing, "max") if missing else {}
+    start = min(pd.Timestamp(r["signal_date"]) for r in pending)
+    sessions = pd.DatetimeIndex(calendar.schedule(start_date=start.date(),
+                          end_date=NOW.date()).index).tz_localize(None).normalize()
+    dates = {}
+    for r in pending:
+        day = pd.Timestamp(r["signal_date"])
+        if day not in dates:
+            dates[day] = sessions[sessions > day]
+        future = dates[day]
+        df = history.get(r["symbol"], extra.get(r["symbol"]))
+        if df is None or df.empty:
+            continue
+        for h in HORIZONS:
+            k = str(h)
+            if k in r["outcomes"] or len(future) < h:
+                continue
+            maturity = future[h-1]
+            if maturity not in df.index:
+                continue   # missing price is not a loss and remains unscored
+            price = float(df.loc[maturity, "Close"])
+            # Yahoo can restate historical prices following a split. Compare
+            # both dates on the same current historical price scale; retain
+            # the original alert price separately for audit.
+            if day not in df.index:
+                continue
+            baseline = float(df.loc[day, "Close"])
+            if not np.isfinite(price) or price <= 0 or not np.isfinite(baseline) or baseline <= 0:
+                continue
+            change = (price/baseline-1)*100
+            signed = change*r["direction"]
+            result = "win" if signed>1e-9 else ("loss" if signed< -1e-9 else "flat")
+            r["outcomes"][k] = {"date":maturity.date().isoformat(), "close":price,
+                               "comparable_signal_close":baseline,
+                               "signed_return_pct":round(signed,6), "result":result}
+    if not MANUAL_TEST:
+        save_state()
+
+
+def direction_report():
+    records = list(direction_records().values())
+    directed = [r for r in records if r["direction"] in (-1,1)]
+    neutral = len(records)-len(directed)
+    lines = ["📈 **V3.0 方向胜率跟踪**",
+             "按信号收盘价至第15/21个美股交易日收盘价比较；周线也用交易日。",
+             f"累计方向样本：{len(directed)}条 | 无方向预警：{neutral}条（不计胜率）",
+             "上涨方向看涨、下跌方向看跌；持平不算赢；未到期或缺数据不计分母。"]
+    def summarize(rows, h):
+        done = [r["outcomes"][str(h)] for r in rows if str(h) in r["outcomes"]]
+        wins = sum(x["result"]=="win" for x in done)
+        flat = sum(x["result"]=="flat" for x in done)
+        pct = f"{wins/len(done):.1%}" if done else "暂无成熟样本"
+        return f"{pct}（{wins}/{len(done)}，观察中/缺数据{len(rows)-len(done)}，持平{flat}）"
+    for period in ("日线","周线"):
+        subset = [r for r in directed if r["period"]==period]
+        lines.append(f"【{period}】")
+        for stage in ("提前预警","突破确认"):
+            rows = [r for r in subset if r["stage"]==stage]
+            if not rows:
+                continue
+            lines.append(f"{stage}合计 | 15日：{summarize(rows,15)} | 约1月：{summarize(rows,21)}")
+            for family, bias in sorted({(r["family"],r["direction"]) for r in rows}):
+                group = [r for r in rows if r["family"]==family and r["direction"]==bias]
+                lines.append(f"{family} | {stage} | {'看涨' if bias==1 else '看跌'}")
+                lines.append("15日："+summarize(group,15)+"\n约1月(21日)："+summarize(group,21))
+        if not subset:
+            lines.append("暂无正式方向信号")
+    lines.append("仅为标的方向命中率，不含交易成本、止损、期权价格或收益；不同阶段分开统计。自新版正式报警起积累。")
+    return "\n".join(lines)
+
+
+def notify_direction_report():
+    message = direction_report()
+    # Reuse the original channel unless a separate tracking webhook was already configured.
+    global WEBHOOK
+    original = WEBHOOK
+    try:
+        WEBHOOK = os.getenv("DISCORD_TRACK_WEBHOOK", "") or original
+        notify(message)
+    finally:
+        WEBHOOK = original
+
 
 def chart_png(symbol, period, df, signal):
     import matplotlib
@@ -807,11 +903,28 @@ def chart_png(symbol, period, df, signal):
     fig, ax = plt.subplots(figsize=(11, 5.5), facecolor="#101827")
     try:
         ax.set_facecolor("#101827")
-        for i in range(left, len(df)):
-            o,h,l,c = df.iloc[i][["Open","High","Low","Close"]]
-            color = "#26b69a" if c >= o else "#ef5350"
-            ax.vlines(i, l, h, color=color, linewidth=1)
-            ax.add_patch(Rectangle((i-.3,min(o,c)),.6,max(abs(c-o),1e-8),color=color))
+        if g.get("kind") == "box":
+            # Draw every candle, even for multi-year boxes, in two collections.
+            from matplotlib.collections import PolyCollection
+            bars = df.iloc[left:]
+            xs = np.arange(left, len(df))
+            oo,hh,ll,cc = (bars[k].to_numpy(dtype=float) for k in ("Open","High","Low","Close"))
+            colors = np.where(cc>=oo,"#26b69a","#ef5350")
+            bottom=np.minimum(oo,cc)
+            top=bottom+np.maximum(np.abs(cc-oo),1e-8)
+            verts=np.stack([np.column_stack((xs-.3,bottom)),
+                            np.column_stack((xs+.3,bottom)),
+                            np.column_stack((xs+.3,top)),
+                            np.column_stack((xs-.3,top))],axis=1)
+            ax.vlines(xs,ll,hh,colors=colors,linewidth=.7)
+            ax.add_collection(PolyCollection(verts,facecolors=colors,edgecolors="none"))
+            ax.autoscale_view()
+        else:
+            for i in range(left, len(df)):
+                o,h,l,c = df.iloc[i][["Open","High","Low","Close"]]
+                color = "#26b69a" if c >= o else "#ef5350"
+                ax.vlines(i, l, h, color=color, linewidth=1)
+                ax.add_patch(Rectangle((i-.3,min(o,c)),.6,max(abs(c-o),1e-8),color=color))
         if g.get("kind") == "vcp":
             end = length
             ax.hlines(g["pivot"], base+start, base+length, color="#559bff", lw=2, label="Pivot")
@@ -827,13 +940,6 @@ def chart_png(symbol, period, df, signal):
             for level,label in [(g["upper"],"Resistance"),(g["lower"],"Support")]:
                 ax.hlines(level,base,base+length,color="#559bff",lw=2,label=label)
             ax.axvline(base+length,color="#eab54b",ls="--",label="Breakout bar")
-        elif g.get("kind") == "gap_doji":
-            end=length
-            ax.add_patch(Rectangle((g["gap_index"]-.5,g["lower"]),.9,g["upper"]-g["lower"],
-                                   color="#eab54b",alpha=.35,label="Gap"))
-            ax.axvline(g["gap_index"],color="#eab54b",ls="--",label="Gap day")
-            ax.scatter(len(df)-1,df["Close"].iloc[-1],s=110,facecolors="none",
-                       edgecolors="#78c6ff",linewidths=2,label="Doji")
         else:
             end = min(g["apex"], length+8)
             x = np.array([start,length])
@@ -878,7 +984,7 @@ def send_signal(symbol, period, signal, df):
     previous = seen.get(key, {})
     # A cooldown also handles small shifts in fitted shape anchors.
     days = 21 if period == "周线" else 7
-    is_new_pattern = signal["geometry"].get("kind") in ("box","gap_doji")
+    is_new_pattern = signal["geometry"].get("kind") == "box"
     if is_new_pattern:
         key += "|" + df.index[-1].date().isoformat()
         previous = seen.get(key, {})
@@ -887,13 +993,11 @@ def send_signal(symbol, period, signal, df):
     if not MANUAL_TEST and previous and (NOW.date()-datetime.fromisoformat(previous["date"]).date()).days < days:
         return False
 
-    direction = (
-        "做多"
-        if signal["direction"] == 1
-        else ("做空" if signal["direction"] == -1 else "待突破")
-    )
+    direction = {1:"看涨（向上）", -1:"看跌（向下）", 0:"方向待确认（双向观察）"}[signal["direction"]]
+    if stage == "提前预警" and signal["direction"] != 0:
+        direction += " · 形态倾向，尚未确认突破"
 
-    if signal["geometry"].get("kind") in ("box","gap_doji"):
+    if signal["geometry"].get("kind") == "box":
         direction = {1:"向上突破",-1:"向下突破",0:"方向未确认"}[signal["direction"]]
 
     emoji = (
@@ -918,7 +1022,7 @@ def send_signal(symbol, period, signal, df):
     )
 
     g = signal["geometry"]
-    if g.get("kind") in ("box","gap_doji"):
+    if g.get("kind") == "box":
         message = (f"{emoji} **{symbol} | {period}**\n"
                    f"形态：{signal['pattern']}\n方向：{direction}\n"
                    f"收盘价：${signal['entry']}\n"
@@ -932,15 +1036,13 @@ def send_signal(symbol, period, signal, df):
     elif g.get("kind") == "box":
         message += (f"\n横盘长度：{g['length']}根K线（不含突破K线）"
                     f"\n箱体上沿：${g['upper']:.2f} | 下沿：${g['lower']:.2f}"
-                    f"\n箱体宽度：{g['width_pct']:.2%}")
-    elif g.get("kind") == "gap_doji":
-        message += (f"\n跳空日期：{g['gap_date']} | 距今 {g['age']}个交易日"
-                    f"\n高开涨幅：{g['gap_pct']:.2%}（相对前收）"
-                    f"\n跳空缺口：${g['lower']:.2f} – ${g['upper']:.2f}"
-                    f"\n十字星实体/振幅：{g['body_pct']:.2%}")
+                    f"\n箱体宽度：{g['width_pct']:.2%}"
+                    f" | 价格高度：${g['upper']-g['lower']:.2f}"
+                    f"\n箱体日期：{df.index[g['base']]:%Y-%m-%d} 至 {df.index[-2]:%Y-%m-%d}")
     else:
         remaining = g["apex"]-g["length"]
         message += (f"\n形态长度：{g['length']-g['start']+1}根K线"
+                    f"\n形态日期：{df.index[g['base']+g['start']]:%Y-%m-%d} 至 {df.index[-1]:%Y-%m-%d}"
                     f"\n识别窗口：{g['length']}根 | 波段间隔：{g['distance']}根"
                     f"\n高点{len(g['peaks'])}个 / 低点{len(g['troughs'])}个 | 交替{g['alternations']}次"
                     f"\n完整三浪：{'是' if g['full_three_wave'] else '否'} | 收敛进度：{g['progress']:.1%}"
@@ -957,10 +1059,13 @@ def send_signal(symbol, period, signal, df):
                 sessions = cal.schedule(start_date=df.index[-1]+pd.Timedelta(days=1), end_date=df.index[-1]+pd.Timedelta(days=steps*3+14))
                 if len(sessions)>=steps:
                     message += f"\n预计收口交易日：{sessions.index[steps-1]:%Y-%m-%d}"
+    message += ("\n方向跟踪：15个交易日 / 21个交易日（约1个月）"
+                if signal["direction"] in (-1, 1) else "\n方向跟踪：未确认方向，暂不计入胜率")
     notify_chart(message, chart_png(symbol, period, df, signal))
     if not MANUAL_TEST:
+        record_direction(symbol, period, signal, df)
         seen[key] = {"date": today, "anchor": signal.get("anchor", today)}
-        STATE.write_text(json.dumps(seen, ensure_ascii=False))
+        save_state()
     return True
 
 
@@ -1022,7 +1127,7 @@ def main():
         return
     NOW = scan_clock
     print(f"模式：{'手动测试' if MANUAL_TEST else '正常扫描'} | 美东运行时间：{wall_now.isoformat()} | 行情截至：{NOW.date()}", flush=True)
-    notify("📊 V2.8 开始美股成交额前800扫描" +
+    notify("📊 V3.0 开始美股成交额前800扫描" +
            ("（日线及最近已收盘周线；不写入预警去重记录）" if MANUAL_TEST else ""))
 
     symbols = get_symbols()
@@ -1064,7 +1169,7 @@ def main():
     del rank_data
 
     history = download_data(
-        top_symbols, "2y"
+        top_symbols, BOX_HISTORY_PERIOD
     )
 
     if len(history) < TOP_N:
@@ -1072,6 +1177,9 @@ def main():
             f"仅获取{len(history)}只历史行情，"
             "未完成800只扫描"
         )
+
+    # Re-evaluate old notifications before scanning today.
+    refresh_direction(history, calendar)
 
     # Determine the last fully completed NYSE week, including holiday weeks.
     completed_label, completed_last_session = completed_week_info(calendar, NOW.date())
@@ -1083,16 +1191,21 @@ def main():
     count = 0
     skipped = []
     weekly_skipped = []
+    pending_triangle = []
     pending_vcp = []
     pending_new = []
-    # Shared NYSE trading-session index for the 4–20-day gap age.
-    session_index = calendar.schedule(start_date=NOW.date()-timedelta(days=400),
-                                      end_date=NOW.date()).index
-    new_counts = {"日线上破":0,"日线下破":0,"周线上破":0,"周线下破":0,"跳空十字星":0}
+    new_counts = {"日线上破":0,"日线下破":0,"周线上破":0,"周线下破":0}
     daily_stats, weekly_stats = new_stats(), new_stats()
 
     for index, symbol in enumerate(top_symbols, 1):
-        df = history[symbol]
+        full_df = history[symbol]
+        # 保留长周期三角形/VCP及趋势过滤的两年历史口径。
+        df = full_df.loc[full_df.index >= pd.Timestamp(NOW.date())-pd.DateOffset(years=2)]
+        if df.empty:
+            skipped.append(symbol)
+            if weekly_scan:
+                weekly_skipped.append(symbol)
+            continue
         trend = weekly_trend(df, completed_label)
 
         # Daily and weekly eligibility are independent. An out-of-date daily
@@ -1100,19 +1213,15 @@ def main():
         if df.index[-1].date() != NOW.date():
             skipped.append(symbol)
         else:
-            for signal in detect_patterns(df, trend, stats=daily_stats, symbol=symbol):
-                if signal["geometry"].get("kind") == "vcp":
-                    pending_vcp.append((symbol, "日线", signal, df))
-                else:
-                    count += int(send_signal(symbol, "日线", signal, df))
+            triangle_df = full_df.tail(max(DAILY_WINDOWS)+1)
+            for signal in detect_patterns(triangle_df, trend, stats=daily_stats, symbol=symbol, include_vcp=False):
+                pending_triangle.append((symbol, "日线", signal, triangle_df))
+            for signal in detect_vcp(df, trend):
+                pending_vcp.append((symbol, "日线", signal, df))
 
-            for signal in detect_box_breakout(df):
+            for signal in detect_box_breakout(full_df):
                 new_counts["日线上破" if signal["direction"]==1 else "日线下破"] += 1
-                pending_new.append((symbol,"日线",signal,df))
-            for signal in detect_gap_doji(df, session_index):
-                new_counts["跳空十字星"] += 1
-                pending_new.append((symbol,"日线",signal,df))
-
+                pending_new.append((symbol,"日线",signal,full_df))
         if weekly_scan:
             w = weekly_data(df, completed_label)
             if (completed_last_session is None or not len(w)
@@ -1127,27 +1236,38 @@ def main():
                         wt = 1
                     elif w["Close"].iloc[-2] < ema.iloc[-2] < ema.iloc[-3]:
                         wt = -1
-                for signal in detect_patterns(w, wt, weekly=True, stats=weekly_stats, symbol=symbol):
-                    if signal["geometry"].get("kind") == "vcp":
-                        pending_vcp.append((symbol, "周线", signal, w))
-                    else:
-                        count += int(send_signal(symbol, "周线", signal, w))
-
-                for signal in detect_box_breakout(w):
+                full_w = weekly_data(full_df, completed_label)
+                triangle_w = full_w.tail(max(WEEKLY_WINDOWS)+1)
+                for signal in detect_patterns(triangle_w, wt, weekly=True, stats=weekly_stats, symbol=symbol, include_vcp=False):
+                    pending_triangle.append((symbol, "周线", signal, triangle_w))
+                for signal in detect_vcp(w, wt):
+                    pending_vcp.append((symbol, "周线", signal, w))
+                for signal in detect_box_breakout(full_w):
                     new_counts["周线上破" if signal["direction"]==1 else "周线下破"] += 1
-                    pending_new.append((symbol,"周线",signal,w))
+                    pending_new.append((symbol,"周线",signal,full_w))
 
         if index % 50 == 0 or index == len(top_symbols):
             print(f"形态扫描进度：{index}/{len(top_symbols)}", flush=True)
 
+    # Prioritize actual triangle duration, comparable across daily and weekly.
+    pending_triangle.sort(key=lambda args: (
+        -(args[3].index[-1] - args[3].index[args[2]["geometry"]["base"]+args[2]["geometry"]["start"]]).days,
+        -(args[2]["geometry"]["length"]-args[2]["geometry"]["start"]), args[0], args[1]))
+    for args in pending_triangle:
+        count += int(send_signal(*args))
+
     for args in pending_vcp:
         count += int(send_signal(*args))
 
+    # 日线与周线统一按真实持续日历天数排序，最长箱体优先。
+    pending_new.sort(key=lambda args: (
+        -(args[3].index[-2] - args[3].index[args[2]["geometry"]["base"]]).days,
+        -args[2]["geometry"]["length"], args[0], args[1]))
     for args in pending_new:
         count += int(send_signal(*args))
 
     notify(
-        f"📊 V2.8 扫描结束\n"
+        f"📊 V3.0 扫描结束\n"
         f"排名行情覆盖率：{coverage:.1%}\n"
         f"日线数据过期：{len(skipped)}只\n"
         + format_stats("日线", daily_stats, DAILY_FOCUS_SPAN) + "\n"
@@ -1158,9 +1278,9 @@ def main():
         + f"VCP符合条件：{len(pending_vcp)}个\n"
         + f"日线横盘：向上突破 {new_counts['日线上破']} | 向下突破 {new_counts['日线下破']}\n"
         + (f"周线横盘：向上突破 {new_counts['周线上破']} | 向下突破 {new_counts['周线下破']}\n" if weekly_scan else "")
-        + f"跳空高开后十字星：{new_counts['跳空十字星']}个\n"
         + f"实际推送：{count}个（全部形态，去重后）"
     )
+    notify_direction_report()
 
 
 if __name__ == "__main__":
