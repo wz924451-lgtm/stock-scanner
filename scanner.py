@@ -433,6 +433,58 @@ def detect_vcp(df, trend):
     return []
 
 
+def detect_second_shooting_star(df):
+    """Completed candles only: first rise, pullback, second rise, shooting star."""
+    if len(df) < 25:
+        return []
+    out = []
+    o,h,l,c,v = (df[k].to_numpy(dtype=float) for k in ("Open","High","Low","Close","Volume"))
+    for j in (len(df)-1, len(df)-2):
+        if j < 24 or not np.isfinite([o[j],h[j],l[j],c[j]]).all():
+            continue
+        span = h[j]-l[j]
+        body = abs(c[j]-o[j])
+        upper = h[j]-max(o[j],c[j])
+        lower = min(o[j],c[j])-l[j]
+        if span <= 0 or body > .35*span or upper < max(2*body,.60*span) or lower > .15*span:
+            continue
+        base = max(0,j-60)
+        if not np.isfinite(h[base:j+1]).all() or not np.isfinite(l[base:j+1]).all():
+            continue
+        peaks = find_peaks(h[base:j], distance=3)[0]+base
+        match = None
+        for p in reversed(peaks):
+            if p-base < 3 or j-p < 5:
+                continue
+            a = base+int(np.argmin(l[base:p]))
+            b = p+1+int(np.argmin(l[p+1:j]))
+            if b-p < 2 or j-b < 2 or l[a]<=0 or l[b]<=0:
+                continue
+            if h[p]/l[a]-1 < .08 or (h[p]-l[b])/h[p] < .04:
+                continue
+            if h[j]/l[b]-1 < .05 or h[j] < .95*h[p]:
+                continue
+            if h[j] < max(h[b:j])*.995 or l[b] <= l[a]:
+                continue
+            match = (a,int(p),b)
+            break
+        if match is None:
+            continue
+        confirmed = j == len(df)-2
+        if confirmed and (not np.isfinite(l[-1]) or l[-1]>=l[j] or h[-1]>=h[j]):
+            continue
+        a,p,b = match
+        avg = np.mean(v[j-20:j])
+        vr = round(float(v[j]/avg),2) if np.isfinite(avg) and avg>0 and np.isfinite(v[j]) else None
+        out.append(dict(pattern="二次上涨射击之星", direction=-1,
+                        stage="跌破确认" if confirmed else "形态预警",
+                        entry=float(l[j]),stop=float(max(h[j],h[p])),target=None,rr=None,volume=vr,
+                        anchor=str(df.index[j].date()),
+                        geometry=dict(kind="shooting_star",base=a,start=0,length=len(df)-1-a,
+                                      points=[a,p,b,j],star=j)))
+    return out
+
+
 def detect_box_breakout(df):
     """最长合格箱体：至少30根完整K线，突破K线不参与拟合。
     没有最长根数限制。宽度、触边、横向漂移等原有质量规则不变。
@@ -865,7 +917,7 @@ def direction_report():
     for period in ("日线","周线"):
         subset = [r for r in directed if r["period"]==period]
         lines.append(f"【{period}】")
-        for stage in ("提前预警","突破确认"):
+        for stage in ("提前预警","突破确认","形态预警","跌破确认"):
             rows = [r for r in subset if r["stage"]==stage]
             if not rows:
                 continue
@@ -935,6 +987,13 @@ def chart_png(symbol, period, df, signal):
                 ax.scatter([px,tx],[ph,tl],facecolors="none",edgecolors="#78c6ff",s=65,zorder=5)
                 ax.annotate(f"{g['depths'][j]:.1%}",(tx,tl),color="#eab54b",xytext=(0,-12),textcoords="offset points")
             ax.axvline(base+length,color="#eab54b",ls="--",label="Alert bar")
+        elif g.get("kind") == "shooting_star":
+            end=length
+            pts=g["points"]
+            ys=[df["Low"].iloc[pts[0]],df["High"].iloc[pts[1]],df["Low"].iloc[pts[2]],df["High"].iloc[pts[3]]]
+            ax.plot(pts,ys,color="#559bff",lw=2,label="Two advances")
+            ax.axvline(g["star"],color="#eab54b",ls="--",label="Shooting star")
+            ax.axhline(signal["entry"],color="#ef5350",ls=":",label="Trigger low")
         elif g.get("kind") == "box":
             end=length
             for level,label in [(g["upper"],"Resistance"),(g["lower"],"Support")]:
@@ -984,9 +1043,9 @@ def send_signal(symbol, period, signal, df):
     previous = seen.get(key, {})
     # A cooldown also handles small shifts in fitted shape anchors.
     days = 21 if period == "周线" else 7
-    is_new_pattern = signal["geometry"].get("kind") == "box"
+    is_new_pattern = signal["geometry"].get("kind") in ("box", "shooting_star")
     if is_new_pattern:
-        key += "|" + df.index[-1].date().isoformat()
+        key += "|" + (signal.get("anchor", df.index[-1].date().isoformat()) if signal["geometry"].get("kind") == "shooting_star" else df.index[-1].date().isoformat())
         previous = seen.get(key, {})
         if not MANUAL_TEST and previous:
             return False
@@ -1029,7 +1088,13 @@ def send_signal(symbol, period, signal, df):
                    f"成交量：{str(signal['volume'])+'倍' if signal['volume'] is not None else '数据不足'}\n"
                    f"图表：https://www.tradingview.com/chart/?symbol={symbol}\n仅为形态筛选信号")
     message += f"\n信号K线日期：{df.index[-1]:%Y-%m-%d}"
-    if g.get("kind") == "vcp":
+    if g.get("kind") == "shooting_star":
+        message = (f"🔴 **{symbol} | {period} | 二次上涨射击之星**\n"
+                   f"阶段：{stage} | 射击之星日期：{df.index[g['star']]:%Y-%m-%d}\n"
+                   f"参考触发价（星线最低）：${signal['entry']:.4g}\n"
+                   f"参考失效位（两次高点较高者）：${signal['stop']:.4g}\n"
+                   f"图表：https://www.tradingview.com/chart/?symbol={symbol}\n仅为形态筛选，非成交记录")
+    elif g.get("kind") == "vcp":
         message += ("\n三次回调幅度：" + " → ".join(f"{d:.1%}" for d in g["depths"])
                     + f"\n压力位：${g['pivot']:.2f} | 最后收缩低点：${g['lower']:.2f}"
                     + f"\n形态长度：{g['length']-g['start']+1}根K线")
@@ -1194,6 +1259,7 @@ def main():
     pending_triangle = []
     pending_vcp = []
     pending_new = []
+    pending_star = []
     new_counts = {"日线上破":0,"日线下破":0,"周线上破":0,"周线下破":0}
     daily_stats, weekly_stats = new_stats(), new_stats()
 
@@ -1219,6 +1285,8 @@ def main():
             for signal in detect_vcp(df, trend):
                 pending_vcp.append((symbol, "日线", signal, df))
 
+            for signal in detect_second_shooting_star(full_df.tail(100)):
+                pending_star.append((symbol,"日线",signal,full_df.tail(100)))
             for signal in detect_box_breakout(full_df):
                 new_counts["日线上破" if signal["direction"]==1 else "日线下破"] += 1
                 pending_new.append((symbol,"日线",signal,full_df))
@@ -1242,6 +1310,8 @@ def main():
                     pending_triangle.append((symbol, "周线", signal, triangle_w))
                 for signal in detect_vcp(w, wt):
                     pending_vcp.append((symbol, "周线", signal, w))
+                for signal in detect_second_shooting_star(full_w.tail(100)):
+                    pending_star.append((symbol,"周线",signal,full_w.tail(100)))
                 for signal in detect_box_breakout(full_w):
                     new_counts["周线上破" if signal["direction"]==1 else "周线下破"] += 1
                     pending_new.append((symbol,"周线",signal,full_w))
@@ -1266,6 +1336,9 @@ def main():
     for args in pending_new:
         count += int(send_signal(*args))
 
+    for args in pending_star:
+        count += int(send_signal(*args))
+
     notify(
         f"📊 V3.0 扫描结束\n"
         f"排名行情覆盖率：{coverage:.1%}\n"
@@ -1276,6 +1349,7 @@ def main():
            + format_stats("周线", weekly_stats, WEEKLY_FOCUS_SPAN) + "\n"
            if weekly_scan else "周线：本周尚未收盘，正常模式跳过；手动模式可检查上周。\n")
         + f"VCP符合条件：{len(pending_vcp)}个\n"
+        + f"二次上涨射击之星：{len(pending_star)}个（日线/周线，预警及跌破确认）\n"
         + f"日线横盘：向上突破 {new_counts['日线上破']} | 向下突破 {new_counts['日线下破']}\n"
         + (f"周线横盘：向上突破 {new_counts['周线上破']} | 向下突破 {new_counts['周线下破']}\n" if weekly_scan else "")
         + f"实际推送：{count}个（全部形态，去重后）"
