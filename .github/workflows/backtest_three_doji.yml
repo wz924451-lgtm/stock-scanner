@@ -1,0 +1,88 @@
+name: 连续三根十字星一周波动研究
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/backtest_three_doji.yml'
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: |
+          python -u - <<'PY'
+          import scanner as sc
+          import pandas as pd
+          import numpy as np
+          import pandas_market_calendars as mcal
+          from pathlib import Path
+          out=Path('doji_results');out.mkdir(exist_ok=True)
+          cal=mcal.get_calendar('NYSE')
+          now=sc.NOW
+          sched=cal.schedule(start_date=now.date()-pd.Timedelta(days=15),end_date=now.date())
+          end=sched[sched.market_close<=pd.Timestamp(now)].index[-1]
+          start=end-pd.DateOffset(years=5)
+          sc.NOW=now.replace(year=end.year,month=end.month,day=end.day)
+          sessions=cal.schedule(start_date=start-pd.Timedelta(days=45),end_date=end).index
+          sc.TOP_N=800
+          symbols=sc.get_symbols()
+          rank_data=sc.download_data(symbols,'3mo')
+          if len(rank_data)<.9*len(symbols):raise RuntimeError('Ranking coverage below 90%')
+          ranks=sc.rank_symbols(rank_data)
+          del rank_data
+          if len(ranks)!=800:raise RuntimeError('Insufficient universe')
+          ranks.to_csv(out/'universe.csv',index=False)
+          history=sc.download_data(ranks.symbol.tolist(),'6y')
+          rows=[]; baseline=[]
+          thresholds=[.05,.10,.15]
+          metrics=['range_pct','max_move_pct','abs_close_pct','rv_pct','prior_rv_pct','next_open_move_pct']
+          for n,(symbol,raw) in enumerate(history.items(),1):
+              df=raw.loc[~raw.index.duplicated()].sort_index().reindex(sessions)
+              o,h,l,c=[df[k].to_numpy(float) for k in ['Open','High','Low','Close']]
+              good=np.isfinite(o+h+l+c)&(l>0)&(h>=np.maximum(o,c))&(l<=np.minimum(o,c))
+              ratio=np.divide(abs(c-o),h-l,out=np.full(len(c),np.inf),where=(h>l)&good)
+              for i in range(5,len(c)-5):
+                  if sessions[i]<start or not good[i-5:i+6].all():continue
+                  a=c[i]; future=c[i+1:i+6]; high=max(h[i+1:i+6]); low=min(l[i+1:i+6])
+                  ret=np.diff(np.log(c[i:i+6])); prior=np.diff(np.log(c[i-5:i+1]))
+                  vals=dict(range_pct=100*(high-low)/a,max_move_pct=100*max(high/a-1,1-low/a,0),abs_close_pct=100*abs(future[-1]/a-1),rv_pct=100*np.sqrt(np.sum(ret**2)),prior_rv_pct=100*np.sqrt(np.sum(prior**2)),next_open_move_pct=100*abs(future[-1]/o[i+1]-1))
+                  for t in thresholds:
+                      hit=bool(np.all(ratio[i-2:i+1]<=t))
+                      if hit and ratio[i-3]<=t:continue
+                      row=dict(symbol=symbol,date=str(sessions[i].date()),threshold=t,**vals)
+                      (rows if hit else baseline).append(row)
+              if n%100==0:print('Scanned',n,flush=True)
+          events=pd.DataFrame(rows); controls=pd.DataFrame(baseline)
+          events.to_csv(out/'events.csv',index=False)
+          summary=[]
+          for t in thresholds:
+              e=events[events.threshold==t]
+              b=controls[(controls.threshold==t)&controls.symbol.isin(e.symbol)]
+              # Weight controls to the same symbol mix as events.
+              weights=e.symbol.value_counts()
+              w=b.symbol.map(weights)/b.symbol.map(b.symbol.value_counts())
+              for name,g,weight in [('three_doji',e,np.ones(len(e))),('same_symbol_other_days',b,w)]:
+                  result=dict(threshold=t,group=name,samples=len(g),symbols=g.symbol.nunique())
+                  for k in metrics:result['mean_'+k]=np.average(g[k],weights=weight) if len(g) else np.nan
+                  for move in [3,5,10,15,20]:result['max_move_ge_'+str(move)+'_pct']=100*np.average(g.max_move_pct>=move,weights=weight) if len(g) else np.nan
+                  result['median_max_move_pct']=g.max_move_pct.median()
+                  summary.append(result)
+          s=pd.DataFrame(summary);s.to_csv(out/'summary.csv',index=False)
+          print('Period',start.date(),end.date(),'downloaded',len(history),'/800',flush=True)
+          print(s.to_string(index=False),flush=True)
+          print('Doji: body/range <= threshold; only first three consecutive; next five sessions; no option quotes. Current universe selection bias, overlapping windows, unmatched calendar/vol regimes. RV = root sum squared daily log returns, not annualized. Controls weighted by symbol; reported median unweighted.',flush=True)
+          if len(history)<720:raise RuntimeError('Historical coverage below 90%')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: three-doji-volatility-results
+          path: doji_results/
+          retention-days: 30
