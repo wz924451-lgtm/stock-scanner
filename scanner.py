@@ -17,6 +17,7 @@ from scipy.signal import find_peaks
 # =====================================
 
 TOP_N = 800
+TRIANGLE_ENABLED = False  # 暂停日线/周线三角形；其他形态继续扫描
 RANK_DAYS = 20
 VOL_RATIO = 1.5
 MIN_RR = 2.0
@@ -1280,8 +1281,9 @@ def main():
             skipped.append(symbol)
         else:
             triangle_df = full_df.tail(max(DAILY_WINDOWS)+1)
-            for signal in detect_patterns(triangle_df, trend, stats=daily_stats, symbol=symbol, include_vcp=False):
-                pending_triangle.append((symbol, "日线", signal, triangle_df))
+            if TRIANGLE_ENABLED:
+                for signal in detect_patterns(triangle_df, trend, stats=daily_stats, symbol=symbol, include_vcp=False):
+                    pending_triangle.append((symbol, "日线", signal, triangle_df))
             for signal in detect_vcp(df, trend):
                 pending_vcp.append((symbol, "日线", signal, df))
 
@@ -1306,8 +1308,9 @@ def main():
                         wt = -1
                 full_w = weekly_data(full_df, completed_label)
                 triangle_w = full_w.tail(max(WEEKLY_WINDOWS)+1)
-                for signal in detect_patterns(triangle_w, wt, weekly=True, stats=weekly_stats, symbol=symbol, include_vcp=False):
-                    pending_triangle.append((symbol, "周线", signal, triangle_w))
+                if TRIANGLE_ENABLED:
+                    for signal in detect_patterns(triangle_w, wt, weekly=True, stats=weekly_stats, symbol=symbol, include_vcp=False):
+                        pending_triangle.append((symbol, "周线", signal, triangle_w))
                 for signal in detect_vcp(w, wt):
                     pending_vcp.append((symbol, "周线", signal, w))
                 for signal in detect_second_shooting_star(full_w.tail(100)):
@@ -1343,10 +1346,10 @@ def main():
         f"📊 V3.0 扫描结束\n"
         f"排名行情覆盖率：{coverage:.1%}\n"
         f"日线数据过期：{len(skipped)}只\n"
-        + format_stats("日线", daily_stats, DAILY_FOCUS_SPAN) + "\n"
+        + (format_stats("日线", daily_stats, DAILY_FOCUS_SPAN) if TRIANGLE_ENABLED else "【日线】三角形暂停") + "\n"
         + (f"周线截至：{completed_label}（周五标签）\n"
            f"周线数据缺失：{len(weekly_skipped)}只\n"
-           + format_stats("周线", weekly_stats, WEEKLY_FOCUS_SPAN) + "\n"
+           + (format_stats("周线", weekly_stats, WEEKLY_FOCUS_SPAN) if TRIANGLE_ENABLED else "【周线】三角形暂停") + "\n"
            if weekly_scan else "周线：本周尚未收盘，正常模式跳过；手动模式可检查上周。\n")
         + f"VCP符合条件：{len(pending_vcp)}个\n"
         + f"二次上涨射击之星：{len(pending_star)}个（日线/周线，预警及跌破确认）\n"
