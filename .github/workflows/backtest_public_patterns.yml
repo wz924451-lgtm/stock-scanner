@@ -1,0 +1,126 @@
+name: 多形态五年横向回测
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/backtest_public_patterns.yml'
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: |
+          python -u - <<'PY'
+          import scanner as sc
+          import pandas as pd
+          import numpy as np
+          import pandas_market_calendars as mcal
+          from pathlib import Path
+          out=Path('pattern_results');out.mkdir(exist_ok=True)
+          cal=mcal.get_calendar('NYSE')
+          now=sc.NOW
+          sched=cal.schedule(start_date=now.date()-pd.Timedelta(days=15),end_date=now.date())
+          end=sched[sched.market_close<=pd.Timestamp(now)].index[-1]
+          start=end-pd.DateOffset(years=5)
+          sc.NOW=now.replace(year=end.year,month=end.month,day=end.day)
+          sessions=cal.schedule(start_date=start-pd.DateOffset(years=1),end_date=end).index
+          sc.TOP_N=800
+          symbols=sc.get_symbols()
+          rank_data=sc.download_data(symbols,'3mo')
+          if len(rank_data)<.9*len(symbols):raise RuntimeError('Ranking coverage below 90%')
+          ranks=sc.rank_symbols(rank_data);del rank_data
+          if len(ranks)!=800:raise RuntimeError('Insufficient universe')
+          ranks.to_csv(out/'universe.csv',index=False)
+          history=sc.download_data(ranks.symbol.tolist(),'6y')
+          rows=[]
+          def detect(o,h,l,c):
+              O,H,L,C=[pd.Series(x) for x in (o,h,l,c)]
+              body=(C-O).abs(); span=H-L; big=body>=.6*span; valid=span>0
+              bull=(C>O)&big&valid; bear=(C<O)&big&valid
+              doji=(body<=.1*span)&valid
+              pre=C.shift(3); trend=pre/C.shift(13)-1
+              desc=bear.shift(3)&bear.shift(2)&bear.shift(1)&(C.shift(3)>C.shift(2))&(C.shift(2)>C.shift(1))
+              asc=bull.shift(3)&bull.shift(2)&bull.shift(1)&(C.shift(3)<C.shift(2))&(C.shift(2)<C.shift(1))
+              strike_up=desc&bull&(O<C.shift(1))&(C>O.shift(3))
+              strike_dn=asc&bear&(O>C.shift(1))&(C<O.shift(3))
+              evening=(trend>.03)&bull.shift(2)&(body.shift(1)<=.35*body.shift(2))&(np.minimum(O.shift(1),C.shift(1))>=C.shift(2))&bear&(C<(O.shift(2)+C.shift(2))/2)
+              crows=(trend>.03)&bear.shift(2)&bear.shift(1)&bear&(C<C.shift(1))&(C.shift(1)<C.shift(2))&(O<=O.shift(1))&(O>=C.shift(1))&(O.shift(1)<=O.shift(2))&(O.shift(1)>=C.shift(2))
+              baby=(trend<-.03)&bear.shift(2)&doji.shift(1)&(H.shift(1)<L.shift(2))&bull&(L>H.shift(1))&(C>(O.shift(2)+C.shift(2))/2)
+              three=doji&doji.shift(1)&doji.shift(2)&~doji.shift(3).fillna(False)
+              out=[('three_line_strike_up',1,strike_up),('three_line_strike_down',-1,strike_dn),('evening_star',-1,evening),('three_black_crows',-1,crows),('bullish_abandoned_baby',1,baby),('three_doji',0,three)]
+              # Approximate explicit geometry, not Bulkowski's proprietary identification.
+              for length in [40,60,100,150]:
+                  handle=max(5,length//8); cup=length-handle; third=cup//3
+                  left=H.shift(length-third+1).rolling(third).max()
+                  middle=L.shift(length-2*third+1).rolling(third).min()
+                  right=H.shift(handle+1).rolling(cup-2*third).max()
+                  rim=pd.concat([left,right],axis=1).max(axis=1)
+                  depth=(rim-middle)/rim
+                  handle_low=L.shift(1).rolling(handle).min()
+                  handle_high=H.shift(1).rolling(handle).max()
+                  shape=(abs(left-right)/rim<=.05)&(depth>=.12)&(depth<=.40)&(handle_low>=rim-depth*rim*.5)&(handle_high<=rim*1.02)
+                  breakout=(C>rim)&(C.shift(1)<=rim)
+                  out.append(('cup_handle',1,shape&breakout))
+                  # Converging support under near-horizontal resistance.
+                  hi=H.shift(1).rolling(length).max()
+                  first=L.shift(length-third+1).rolling(third).min()
+                  last=L.shift(1).rolling(third).min()
+                  touch=(H.shift(1)>=hi*.985).rolling(length).sum()
+                  out.append(('ascending_triangle',1,(last>first*1.03)&(touch>=2)&(C>hi)&(C.shift(1)<=hi)))
+                  # Two separated troughs of similar depth with a neckline.
+                  a=L.shift(length-third+1).rolling(third).min()
+                  b=L.shift(1).rolling(third).min()
+                  neck=H.shift(third+1).rolling(length-2*third).max()
+                  out.append(('double_bottom',1,(abs(a-b)/((a+b)/2)<=.04)&(neck/np.maximum(a,b)>=1.08)&(C>neck)&(C.shift(1)<=neck)))
+              merged={}
+              for name,direction,mask in out:
+                  key=(name,direction);mask=mask.fillna(False)
+                  merged[key]=merged.get(key,pd.Series(False,index=O.index))|mask
+              return merged
+          for n,(symbol,raw) in enumerate(history.items(),1):
+              df=raw.loc[~raw.index.duplicated()].sort_index().reindex(sessions)
+              for period,bars in [('daily',df),('weekly',df.resample('W-FRI').agg({'Open':'first','High':'max','Low':'min','Close':'last','Volume':'sum'}))]:
+                  if period=='weekly':bars=bars.loc[bars.index<=end+pd.Timedelta(days=4-end.weekday())]
+                  o,h,l,c=[bars[k].to_numpy(float) for k in ['Open','High','Low','Close']]
+                  masks=detect(o,h,l,c)
+                  for (name,direction),mask in masks.items():
+                      for i in np.flatnonzero(mask.to_numpy()):
+                          date=bars.index[i]
+                          if date<start:continue
+                          k=df.index.searchsorted(date,side='right')
+                          if k>=len(df):continue
+                          entry=float(df.Open.iloc[k])
+                          if not np.isfinite(entry) or entry<=0:continue
+                          for horizon in [5,10,15,20]:
+                              if k+horizon>len(df):continue
+                              w=df.iloc[k:k+horizon]
+                              if w[['Close','High','Low']].isna().any().any():continue
+                              endret=float(w.Close.iloc[-1]/entry-1)
+                              maxmove=max(float(w.High.max()/entry-1),float(1-w.Low.min()/entry),0)
+                              rng=float((w.High.max()-w.Low.min())/entry)
+                              rows.append(dict(symbol=symbol,period=period,pattern=name,direction=direction,date=str(date.date()),horizon=horizon,net_pct=100*(direction*endret-.002) if direction else np.nan,close_abs_pct=100*abs(endret),max_move_pct=100*maxmove,range_pct=100*rng))
+              if n%100==0:print('Scanned',n,flush=True)
+          events=pd.DataFrame(rows);events.to_csv(out/'events.csv',index=False)
+          summary=[]
+          for (period,pattern,horizon),g in events.groupby(['period','pattern','horizon']):
+              r=g.net_pct.dropna();loss=-r[r<0].sum()
+              summary.append(dict(period=period,pattern=pattern,horizon=horizon,samples=len(g),symbols=g.symbol.nunique(),win_rate_pct=100*(r>0).mean() if len(r) else np.nan,mean_net_pct=r.mean(),profit_factor=r[r>0].sum()/loss if loss>0 else np.nan,mean_range_pct=g.range_pct.mean(),mean_abs_close_pct=g.close_abs_pct.mean(),max_move_ge5_pct=100*(g.max_move_pct>=5).mean(),max_move_ge10_pct=100*(g.max_move_pct>=10).mean()))
+          s=pd.DataFrame(summary);s.to_csv(out/'summary.csv',index=False)
+          print('Period',start.date(),end.date(),'downloaded',len(history),'/800',flush=True)
+          print(s.to_string(index=False),flush=True)
+          print('Custom approximations, not published exact rules. Next daily open; fixed trading-day horizons; 0.20% illustrative cost; excludes borrowing, dividends, slippage beyond cost. Overlapping events; current universe selection bias; no portfolio return. Weekly partial ending date has no future entry. No option data.',flush=True)
+          if len(history)<720:raise RuntimeError('Historical coverage below 90%')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: public-pattern-five-year-results
+          path: pattern_results/
+          retention-days: 30
